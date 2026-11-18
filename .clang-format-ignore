@@ -1,0 +1,4 @@
+# Embedded web frontend (HTML/CSS/JS strings)
+src/web_frontend.h
+# Verbatim copy from MeshCore
+src/variants/heltec_v4/pins_arduino.h
