@@ -26,7 +26,7 @@
 #include <stdint.h>
 #include <string.h>
 
-#define MESHBRIDGE_VERSION "1.7.0"
+#define MESHBRIDGE_VERSION "1.8.0"
 
 // MeshCore uses a longer preamble for low spreading factors (32 for SF8 and below, 16 otherwise)
 #define LORA_PREAMBLE(sf)  ((sf) <= 8 ? 32 : 16)
@@ -66,16 +66,25 @@ static inline bool loraParamsValid(int sf, int cr, float bw) {
 
 // Public channel messages: ring buffer in RAM, shown on the /messages page
 #define MSG_BUF_COUNT     35
-#define MSG_TEXT_MAX      161 // MeshCore text limit (160) + terminator
+#define MSG_TEXT_MAX      161  // MeshCore text limit (160) + terminator
+#define MSG_SRC_LORA      0x01 // received via LoRa
+#define MSG_SRC_TCP       0x02 // received via the TCP bridge
+
+// Scope whitelist and hashtag channel list (/filter page)
+#define FLT_LIST_MAX      8                             // max. names per list
+#define FLT_NAME_MAX      31                            // name incl. '#' + terminator (MeshCore region name)
+#define FLT_LIST_STR_MAX  (FLT_LIST_MAX * FLT_NAME_MAX) // stored comma-separated list
 
 struct PublicMsg {
   uint32_t rxMs;   // millis() at reception
   uint32_t sentTs; // sender timestamp (duplicate detection)
   uint16_t mac;    // packet MAC (duplicate detection)
-  int16_t rssi;
-  float snr;
+  int16_t rssi;    // LoRa only
+  float snr;       // LoRa only
   uint8_t hops;
+  uint8_t src;             // MSG_SRC_* bits
   char text[MSG_TEXT_MAX]; // "name: message"
+  char chan[FLT_NAME_MAX]; // channel name ("Public" or "#name")
 };
 
 // =============================================================================

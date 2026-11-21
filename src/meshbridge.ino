@@ -66,6 +66,9 @@
 #define MC_ROUTE_MASK             0x03
 #define MC_PAYLOAD_TYPE_SHIFT     2
 #define MC_PAYLOAD_TYPE_MASK      0x0F
+#define MC_VERSION_SHIFT          6
+#define MC_MAX_PATH_SIZE          64  // MeshCore MAX_PATH_SIZE
+#define MC_MAX_PAYLOAD            184 // MeshCore MAX_PACKET_PAYLOAD
 #define MC_ROUTE_TRANSPORT_FLOOD  0x00
 #define MC_ROUTE_FLOOD            0x01
 #define MC_ROUTE_DIRECT           0x02
@@ -79,10 +82,14 @@
 #define MC_PAYLOAD_GRP_DATA       0x06
 #define MC_PAYLOAD_ANON_REQ       0x07
 #define MC_PAYLOAD_PATH           0x08
+#define MC_PAYLOAD_TRACE          0x09
+#define MC_PAYLOAD_MULTIPART      0x0A
 #define MC_PAYLOAD_CONTROL        0x0B
+#define MC_PAYLOAD_RAW_CUSTOM     0x0F
 #define MC_PATH_HASH_SIZE(b)      (((b) >> 6) + 1)
 #define MC_PATH_HOP_COUNT(b)      ((b) & 63)
-#define MC_ADVERT_PUBKEY_OFFSET   68
+#define MC_ADVERT_PUBKEY_OFFSET   0
+#define LOG_HEX_BYTES             24 // bytes logged for packets of unknown payload type
 
 // MeshCore public channel: well-known 16-byte PSK (base64 "izOH6cXN6mrJ5e26oRXNcg==").
 // Channel hash = first byte of SHA-256(PSK). GRP_TXT payload: [hash 1B][MAC 2B][AES-128-ECB data].
@@ -100,6 +107,10 @@
 #define WIFI_CONNECT_TIMEOUT_MS   10000
 #define TX_RX_TURNAROUND_MS       5
 #define DUTY_WINDOW_MS            3600000UL
+#define DUTY_EST_PACKET_LEN       255 // MeshCore MAX_TRANS_UNIT
+#define DUTY_MIN_RESERVE_MS       100
+#define LOAD_SHED_ADVERT_PCT      50 // used budget % from which adverts are skipped
+#define LOAD_SHED_GROUP_PCT       85 // used budget % from which group messages and RAW_CUSTOM are skipped
 
 // ─── Includes ────────────────────────────────────────────────────────────────
 #include <Arduino.h>
@@ -160,6 +171,22 @@ Settings cfg;
 // Allow the server to change SF/CR/BW via SET_LORA. Stored in its own NVS key ("rlora"),
 // not in Settings, so existing stored settings stay valid. Default: false.
 bool remoteLoraAllow = false;
+
+// Skip low-priority packets when the duty cycle budget runs low. Stored in its own
+// NVS key ("lshed"), not in Settings, so existing stored settings stay valid. Default: false.
+bool loadShedding = false;
+
+// Block payload types not defined by MeshCore (0x0C-0x0E) in the LoRa receive path. Stored in its
+// own NVS key ("funknown"), not in Settings, so existing stored settings stay valid. Default: false.
+bool filterUnknownType = false;
+
+// Scope whitelist and group filter (/filter page). Stored in their own NVS keys ("scopes",
+// "hashtags", "gblkpub", "gblkoth"), not in Settings, so existing stored settings stay valid.
+// The lists are comma-separated names ("#de,#hamburg"); empty list = filter off.
+String scopeListStr = "";
+String hashtagListStr = "";
+bool grpBlockPublic = false; // block the public channel
+bool grpBlockOther = false;  // block group channels that are neither public nor in the hashtag list
 
 // ─── Runtime State ────────────────────────────────────────────────────────────
 #ifdef HAS_DISPLAY
@@ -224,8 +251,24 @@ static int payloadTxIdx = 0;
 
 // Duty Cycle
 uint32_t dutyTxStart = 0;
-uint32_t dutyTotalMs = 0;
+uint32_t dutyBudgetMs = 0;
+uint32_t dutyLastUpdateMs = 0;
+uint32_t dutyCurMs = 0;  // measured TX time in the current window (display only)
+uint32_t dutyPrevMs = 0; // measured TX time in the previous window (display only)
 uint32_t dutyWindowStart = 0;
+
+// Airtime statistics per payload type (display only). "cur"/"prev" follow the
+// duty cycle display window, "boot" counts since start.
+#define MC_PAYLOAD_TYPES 16
+struct TxStats {
+  uint32_t cur[MC_PAYLOAD_TYPES];
+  uint32_t prev[MC_PAYLOAD_TYPES];
+  uint32_t boot[MC_PAYLOAD_TYPES];
+};
+TxStats statTxCount;
+TxStats statTxMs;
+TxStats statShed;
+TxStats statBlocked;
 
 // Watchdog
 uint32_t lastWdtResetMs = 0;
@@ -235,7 +278,7 @@ uint32_t lastWdtResetMs = 0;
 char logBuf[LOG_BUF];
 int logHead = 0, logTail = 0;
 
-// Public channel messages (ring buffer, newest entry at msgHead - 1)
+// Channel messages: public + hashtag list (ring buffer, newest entry at msgHead - 1)
 PublicMsg msgBuf[MSG_BUF_COUNT];
 int msgHead = 0, msgCount = 0;
 
@@ -249,11 +292,22 @@ struct McPacketInfo {
   bool src_is_forwarder;
   uint16_t payload_offset;
   uint16_t transport_code;
+  uint8_t next_hash; // DIRECT: first path entry = next hop
 };
+
+// Scope or channel with its key. Hashtag scopes and channels: key = first 16 bytes of SHA-256("#name").
+struct NamedKey {
+  char name[FLT_NAME_MAX];
+  uint8_t key[16];
+  uint8_t hash; // channel hash = first byte of SHA-256(key)
+};
+NamedKey scopeKeys[FLT_LIST_MAX], hashtagKeys[FLT_LIST_MAX];
+int scopeKeyCount = 0, hashtagKeyCount = 0;
 
 // ─── Forward Declarations ────────────────────────────────────────────────────
 void loadSettings();
 void saveSettings();
+void applyNameLists();
 void applyDefaults();
 void startWiFi();
 void setupLoRa();
@@ -281,10 +335,13 @@ McPacketInfo parseMcPacket(const uint8_t* buf, int len);
 const char* mcRouteName(uint8_t rt);
 const char* mcTypeName(uint8_t pt);
 void mcAddrStr(const McPacketInfo& info, char* out, int out_len);
-void msgStorePublic(const uint8_t* buf, int len, const McPacketInfo& info, float rssi, float snr);
+void msgStoreGroup(const uint8_t* buf, int len, const McPacketInfo& info, const NamedKey& ch, float rssi,
+                   float snr, uint8_t src);
 float dutyGetPct();
+bool dutyTxAllowed();
 void dutyTxBegin();
-void dutyTxEnd();
+void dutyTxEnd(uint8_t payloadType);
+void statAdd(TxStats& s, uint8_t payloadType, uint32_t value);
 #ifdef HAS_DISPLAY
 void displayPower(bool on);
 void updateDisplay();
@@ -314,6 +371,13 @@ void logLine(const String& s) {
 void applyDefaults() {
   memcpy(&cfg, &DEFAULT_SETTINGS, sizeof(Settings));
   remoteLoraAllow = false;
+  loadShedding = false;
+  filterUnknownType = false;
+  scopeListStr = "";
+  hashtagListStr = "";
+  grpBlockPublic = false;
+  grpBlockOther = false;
+  applyNameLists();
 }
 
 void loadSettings() {
@@ -326,6 +390,13 @@ void loadSettings() {
     logLine(String("[NVS] Size changed (") + storedSize + " -> " + sizeof(Settings) + ") – defaults loaded.");
   }
   remoteLoraAllow = prefs.getBool("rlora", false);
+  loadShedding = prefs.getBool("lshed", false);
+  filterUnknownType = prefs.getBool("funknown", false);
+  scopeListStr = prefs.getString("scopes", "");
+  hashtagListStr = prefs.getString("hashtags", "");
+  grpBlockPublic = prefs.getBool("gblkpub", false);
+  grpBlockOther = prefs.getBool("gblkoth", false);
+  applyNameLists();
   prefs.end();
 }
 
@@ -333,33 +404,143 @@ void saveSettings() {
   prefs.begin("cfg", false);
   prefs.putBytes("s", &cfg, sizeof(cfg));
   prefs.putBool("rlora", remoteLoraAllow);
+  prefs.putBool("lshed", loadShedding);
+  prefs.putBool("funknown", filterUnknownType);
+  prefs.putString("scopes", scopeListStr);
+  prefs.putString("hashtags", hashtagListStr);
+  prefs.putBool("gblkpub", grpBlockPublic);
+  prefs.putBool("gblkoth", grpBlockOther);
   prefs.end();
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
 //  Duty Cycle
 // ─────────────────────────────────────────────────────────────────────────────
+// Token bucket as in MeshCore's Dispatcher: the budget is the allowed share of
+// the window, it refills continuously and is full after boot.
+float dutyFactor() {
+  return cfg.dutyCycleMaxPct / 100.0f;
+}
+
+uint32_t dutyMaxBudgetMs() {
+  return (uint32_t)(DUTY_WINDOW_MS * dutyFactor());
+}
+
+void dutyUpdateBudget() {
+  uint32_t now = millis();
+  uint32_t refill = (uint32_t)((now - dutyLastUpdateMs) * dutyFactor());
+  if (refill > 0) {
+    dutyBudgetMs += refill;
+    uint32_t maxBudget = dutyMaxBudgetMs();
+    if (dutyBudgetMs > maxBudget) dutyBudgetMs = maxBudget;
+    dutyLastUpdateMs = now;
+  }
+}
+
+void dutyBegin() {
+  dutyBudgetMs = dutyMaxBudgetMs();
+  dutyLastUpdateMs = millis();
+  dutyWindowStart = dutyLastUpdateMs;
+}
+
+void statRoll(TxStats& s, bool keep) {
+  for (int i = 0; i < MC_PAYLOAD_TYPES; i++) {
+    s.prev[i] = keep ? s.cur[i] : 0;
+    s.cur[i] = 0;
+  }
+}
+
+// Display only: moves the current window to the previous one once an hour has passed.
+void dutyRollWindow() {
+  uint32_t age = millis() - dutyWindowStart;
+  if (age < DUTY_WINDOW_MS) return;
+  bool keep = age < 2 * DUTY_WINDOW_MS;
+  dutyPrevMs = keep ? dutyCurMs : 0;
+  dutyCurMs = 0;
+  statRoll(statTxCount, keep);
+  statRoll(statTxMs, keep);
+  statRoll(statShed, keep);
+  statRoll(statBlocked, keep);
+  dutyWindowStart += age - age % DUTY_WINDOW_MS;
+}
+
+void statAdd(TxStats& s, uint8_t payloadType, uint32_t value) {
+  dutyRollWindow();
+  uint8_t t = payloadType & (MC_PAYLOAD_TYPES - 1);
+  s.cur[t] += value;
+  s.boot[t] += value;
+}
+
+// Web frontend: value of one statistic for one payload type, either since boot
+// or for approx. the last hour (current window plus share of the previous one).
+float airtimeStat(uint8_t kind, uint8_t payloadType, bool sinceBoot) {
+  TxStats* s = &statTxCount;
+  if (kind == AIRTIME_TX_MS)
+    s = &statTxMs;
+  else if (kind == AIRTIME_SHED)
+    s = &statShed;
+  else if (kind == AIRTIME_BLOCKED)
+    s = &statBlocked;
+  uint8_t t = payloadType & (MC_PAYLOAD_TYPES - 1);
+  if (sinceBoot) return (float)s->boot[t];
+  dutyRollWindow();
+  uint32_t elapsed = millis() - dutyWindowStart;
+  return (float)s->cur[t] + (float)s->prev[t] * (float)(DUTY_WINDOW_MS - elapsed) / (float)DUTY_WINDOW_MS;
+}
+
+// Requires half the airtime of a max-size packet, but at least the reserve.
+bool dutyTxAllowed() {
+  dutyUpdateBudget();
+  uint32_t needed = (uint32_t)(radio.getTimeOnAir(DUTY_EST_PACKET_LEN) / 1000) / 2;
+  if (needed < DUTY_MIN_RESERVE_MS) needed = DUTY_MIN_RESERVE_MS;
+  return dutyBudgetMs >= needed;
+}
+
 void dutyTxBegin() {
   dutyTxStart = millis();
 }
 
-void dutyTxEnd() {
+void dutyTxEnd(uint8_t payloadType) {
   if (dutyTxStart == 0) return;
-  uint32_t now = millis();
-  if (now - dutyWindowStart >= DUTY_WINDOW_MS) {
-    dutyWindowStart = now;
-    dutyTotalMs = 0;
-  }
-  dutyTotalMs += now - dutyTxStart;
+  uint32_t txMs = millis() - dutyTxStart;
   dutyTxStart = 0;
+  dutyUpdateBudget();
+  dutyBudgetMs = (txMs > dutyBudgetMs) ? 0 : dutyBudgetMs - txMs;
+  dutyRollWindow();
+  dutyCurMs += txMs;
+  statAdd(statTxCount, payloadType, 1);
+  statAdd(statTxMs, payloadType, txMs);
 }
 
+// Display only: measured TX time of approx. the last hour in percent
+// (current window plus the remaining share of the previous window).
 float dutyGetPct() {
-  uint32_t now = millis();
-  if (now - dutyWindowStart >= DUTY_WINDOW_MS) return 0.0f;
-  uint32_t elapsed = now - dutyWindowStart;
-  if (elapsed == 0) return 0.0f;
-  return 100.0f * (float)dutyTotalMs / (float)elapsed;
+  dutyRollWindow();
+  uint32_t elapsed = millis() - dutyWindowStart;
+  float prevShare = (float)dutyPrevMs * (float)(DUTY_WINDOW_MS - elapsed) / (float)DUTY_WINDOW_MS;
+  return 100.0f * ((float)dutyCurMs + prevShare) / (float)DUTY_WINDOW_MS;
+}
+
+// Used share of the maximum budget in percent.
+float dutyBudgetUsedPct() {
+  dutyUpdateBudget();
+  uint32_t maxBudget = dutyMaxBudgetMs();
+  if (maxBudget == 0 || dutyBudgetMs >= maxBudget) return 0.0f;
+  return 100.0f * (float)(maxBudget - dutyBudgetMs) / (float)maxBudget;
+}
+
+// Load shedding: true if this payload type must be skipped at the given used budget.
+bool loadShedSkip(uint8_t payloadType, float usedPct) {
+  switch (payloadType) {
+  case MC_PAYLOAD_ADVERT:
+    return usedPct >= LOAD_SHED_ADVERT_PCT;
+  case MC_PAYLOAD_GRP_TXT:
+  case MC_PAYLOAD_GRP_DATA:
+  case MC_PAYLOAD_RAW_CUSTOM:
+    return usedPct >= LOAD_SHED_GROUP_PCT;
+  default:
+    return false;
+  }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -385,7 +566,7 @@ void ledLoop() {
 //  MeshCore packet parsing
 // ─────────────────────────────────────────────────────────────────────────────
 McPacketInfo parseMcPacket(const uint8_t* buf, int len) {
-  McPacketInfo info = { 0, 0, 0, 0xFF, 0xFF, false, 0, 0 };
+  McPacketInfo info = { 0, 0, 0, 0xFF, 0xFF, false, 0, 0, 0xFF };
   if (len < 2) return info;
   uint8_t header = buf[0];
   info.route_type = header & MC_ROUTE_MASK;
@@ -401,8 +582,14 @@ McPacketInfo parseMcPacket(const uint8_t* buf, int len) {
   uint8_t hop_count = MC_PATH_HOP_COUNT(path_len_byte);
   info.path_len = hop_count;
   if (hop_count > 0 && pos + (int)(hop_count * hash_size) <= len) {
-    info.src_hash = buf[pos + (hop_count - 1) * hash_size];
-    info.src_is_forwarder = true;
+    // FLOOD: the path grows, the last entry is the last forwarder.
+    // DIRECT: the path holds the remaining route, the first entry is the next hop.
+    if (info.route_type == MC_ROUTE_DIRECT || info.route_type == MC_ROUTE_TRANSPORT_DIRECT) {
+      info.next_hash = buf[pos];
+    } else {
+      info.src_hash = buf[pos + (hop_count - 1) * hash_size];
+      info.src_is_forwarder = true;
+    }
   }
   int payload_offset = pos + hop_count * hash_size;
   info.payload_offset = (uint16_t)payload_offset;
@@ -475,51 +662,171 @@ const char* mcTypeName(uint8_t pt) {
     return "ANON";
   case MC_PAYLOAD_PATH:
     return "PATH";
+  case MC_PAYLOAD_TRACE:
+    return "TRACE";
+  case MC_PAYLOAD_MULTIPART:
+    return "MULTI";
   case MC_PAYLOAD_CONTROL:
     return "CTRL";
+  case MC_PAYLOAD_RAW_CUSTOM:
+    return "RAW";
   default:
     return "?";
   }
 }
 
 void mcAddrStr(const McPacketInfo& info, char* out, int out_len) {
+  int n = 0;
+  out[0] = 0;
   if (info.src_hash != 0xFF && info.dst_hash != 0xFF)
-    snprintf(out, out_len, " %02x->%02x", info.src_hash, info.dst_hash);
+    n = snprintf(out, out_len, " %02x->%02x", info.src_hash, info.dst_hash);
   else if (info.dst_hash != 0xFF)
-    snprintf(out, out_len, " dst=%02x", info.dst_hash);
+    n = snprintf(out, out_len, " dst=%02x", info.dst_hash);
   else if (info.src_hash != 0xFF)
-    snprintf(out, out_len, " src=%02x", info.src_hash);
-  else
-    out[0] = 0;
+    n = snprintf(out, out_len, " src=%02x", info.src_hash);
+  if (info.next_hash != 0xFF && n >= 0 && n < out_len)
+    snprintf(out + n, out_len - n, " next=%02x", info.next_hash);
+}
+
+// Logs the first bytes of packets whose payload type MeshCore does not define (0x0C-0x0E)
+void logUnknownHex(const uint8_t* buf, int len, uint8_t payloadType) {
+  if (payloadType <= MC_PAYLOAD_CONTROL || payloadType >= MC_PAYLOAD_RAW_CUSTOM) return;
+  char line[24 + LOG_HEX_BYTES * 3];
+  int n = snprintf(line, sizeof(line), "[HEX] 0x%02x %dB:", payloadType, len);
+  for (int i = 0; i < len && i < LOG_HEX_BYTES && n < (int)sizeof(line); i++)
+    n += snprintf(line + n, sizeof(line) - n, " %02x", buf[i]);
+  logLine(line);
+}
+
+// Checks that MeshCore applies before processing a received packet (Dispatcher::tryParsePacket).
+// Returns the filter reason, or nullptr if MeshCore would accept the packet.
+const char* mcRejectReason(const uint8_t* buf, int len) {
+  if ((buf[0] >> MC_VERSION_SHIFT) != 0) return "version";
+  uint8_t route = buf[0] & MC_ROUTE_MASK;
+  int pos = (route == MC_ROUTE_TRANSPORT_FLOOD || route == MC_ROUTE_TRANSPORT_DIRECT) ? 5 : 1;
+  if (pos >= len) return "bad path";
+  uint8_t pathLenByte = buf[pos++];
+  if ((pathLenByte >> 6) == 3) return "bad path"; // hash size 4 is reserved
+  int pathBytes = MC_PATH_HOP_COUNT(pathLenByte) * MC_PATH_HASH_SIZE(pathLenByte);
+  if (pathBytes > MC_MAX_PATH_SIZE || pos + pathBytes > len) return "bad path";
+  if (len - pos - pathBytes > MC_MAX_PAYLOAD) return "too big";
+  return nullptr;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-//  Public channel messages
+//  Group channels: scope whitelist, channel detection, channel messages
 // ─────────────────────────────────────────────────────────────────────────────
-static const uint8_t MC_PUBLIC_GRP_KEY[16] = { 0x8b, 0x33, 0x87, 0xe9, 0xc5, 0xcd, 0xea, 0x6a,
-                                               0xc9, 0xe5, 0xed, 0xba, 0xa1, 0x15, 0xcd, 0x72 };
+static const NamedKey MC_PUBLIC_GRP = { "Public",
+                                        { 0x8b, 0x33, 0x87, 0xe9, 0xc5, 0xcd, 0xea, 0x6a, 0xc9, 0xe5, 0xed,
+                                          0xba, 0xa1, 0x15, 0xcd, 0x72 },
+                                        MC_PUBLIC_GRP_HASH };
 
-// Decrypts a GRP_TXT packet of the public channel and stores it in msgBuf. Other channels,
-// packets with a wrong MAC, other text types and duplicates are ignored.
-void msgStorePublic(const uint8_t* buf, int len, const McPacketInfo& info, float rssi, float snr) {
-  if (info.payload_offset == 0) return;
+// Splits a comma-separated list into names (spaces removed, missing '#' added) and derives the keys.
+// Names that are too long or contain HTML special characters are dropped. Returns the cleaned list.
+static String parseNameList(const String& in, NamedKey* keys, int& count) {
+  const mbedtls_md_info_t* sha = mbedtls_md_info_from_type(MBEDTLS_MD_SHA256);
+  String out = "";
+  count = 0;
+  int start = 0;
+  while (start < (int)in.length() && count < FLT_LIST_MAX) {
+    int end = in.indexOf(',', start);
+    if (end < 0) end = in.length();
+    String n = in.substring(start, end);
+    start = end + 1;
+    n.replace(" ", "");
+    if (n.length() == 0) continue;
+    if (n[0] != '#') n = "#" + n;
+    if (n.length() >= FLT_NAME_MAX || strpbrk(n.c_str(), "'\"<>&")) continue;
+    NamedKey& k = keys[count++];
+    strlcpy(k.name, n.c_str(), sizeof(k.name));
+    uint8_t h[32];
+    mbedtls_md(sha, (const uint8_t*)k.name, strlen(k.name), h);
+    memcpy(k.key, h, sizeof(k.key));
+    mbedtls_md(sha, k.key, sizeof(k.key), h);
+    k.hash = h[0];
+    if (out.length()) out += ",";
+    out += k.name;
+  }
+  return out;
+}
+
+// Parses scopeListStr and hashtagListStr into their keys (after loading or changing the lists)
+void applyNameLists() {
+  scopeListStr = parseNameList(scopeListStr, scopeKeys, scopeKeyCount);
+  hashtagListStr = parseNameList(hashtagListStr, hashtagKeys, hashtagKeyCount);
+}
+
+// Scope whitelist as in MeshCore repeaters (RegionMap::findMatch): a T-FLOOD packet with a transport
+// code must match one of the allowed scopes. Code = first 2 bytes of HMAC-SHA256(key, type + payload),
+// 0000 and FFFF are reserved. Packets without transport code are not checked here.
+bool scopeAllowed(const uint8_t* buf, int len, const McPacketInfo& info) {
+  if (scopeKeyCount == 0 || info.route_type != MC_ROUTE_TRANSPORT_FLOOD || info.transport_code == 0)
+    return true;
+  int payLen = len - info.payload_offset;
+  if (info.payload_offset == 0 || payLen < 0) return false;
+  uint8_t msg[FRAME_MAX + 1];
+  msg[0] = info.payload_type;
+  memcpy(msg + 1, buf + info.payload_offset, payLen);
+  uint8_t mac[32];
+  for (int i = 0; i < scopeKeyCount; i++) {
+    mbedtls_md_hmac(mbedtls_md_info_from_type(MBEDTLS_MD_SHA256), scopeKeys[i].key, sizeof(scopeKeys[i].key),
+                    msg, payLen + 1, mac);
+    uint16_t code = (uint16_t)mac[0] | ((uint16_t)mac[1] << 8);
+    if (code == 0)
+      code = 1;
+    else if (code == 0xFFFF)
+      code = 0xFFFE;
+    if (code == info.transport_code) return true;
+  }
+  return false;
+}
+
+// MAC of a group packet: HMAC-SHA256 over the ciphertext, key = channel key padded with zeros
+// to 32 bytes, first 2 bytes
+static bool grpMacMatch(const uint8_t* pay, int payLen, const NamedKey& ch) {
+  int cipherLen = payLen - MC_GRP_HDR_LEN;
+  if (pay[0] != ch.hash || cipherLen < 16 || cipherLen % 16 != 0) return false;
+  uint8_t macKey[32] = { 0 };
+  memcpy(macKey, ch.key, sizeof(ch.key));
+  uint8_t mac[32];
+  mbedtls_md_hmac(mbedtls_md_info_from_type(MBEDTLS_MD_SHA256), macKey, sizeof(macKey), pay + MC_GRP_HDR_LEN,
+                  cipherLen, mac);
+  return mac[0] == pay[1] && mac[1] == pay[2];
+}
+
+// Channel of a GRP_TXT / GRP_DATA packet: the public channel, a channel of the hashtag list, or
+// nullptr (other packet type, private channel or hashtag channel not in the list)
+const NamedKey* grpChannel(const uint8_t* buf, int len, const McPacketInfo& info) {
+  if (info.payload_type != MC_PAYLOAD_GRP_TXT && info.payload_type != MC_PAYLOAD_GRP_DATA) return nullptr;
+  if (info.payload_offset == 0 || info.payload_offset >= len) return nullptr;
+  const uint8_t* pay = buf + info.payload_offset;
+  int payLen = len - info.payload_offset;
+  if (grpMacMatch(pay, payLen, MC_PUBLIC_GRP)) return &MC_PUBLIC_GRP;
+  for (int i = 0; i < hashtagKeyCount; i++)
+    if (grpMacMatch(pay, payLen, hashtagKeys[i])) return &hashtagKeys[i];
+  return nullptr;
+}
+
+// Appends the channel name to the address string of the log line
+static void addrAddChannel(char* addr, int addrLen, const NamedKey* ch) {
+  if (!ch) return;
+  strlcat(addr, " ", addrLen);
+  strlcat(addr, ch->name, addrLen);
+}
+
+// Decrypts a GRP_TXT packet of a known channel (MAC checked by grpChannel()) and stores it in msgBuf.
+// Other text types are ignored. A duplicate only adds its source (src: MSG_SRC_*); RSSI, SNR and hops
+// are taken from the LoRa reception.
+void msgStoreGroup(const uint8_t* buf, int len, const McPacketInfo& info, const NamedKey& ch, float rssi,
+                   float snr, uint8_t src) {
   const uint8_t* pay = buf + info.payload_offset;
   int cipherLen = len - info.payload_offset - MC_GRP_HDR_LEN;
-  if (cipherLen < 16 || cipherLen % 16 != 0 || pay[0] != MC_PUBLIC_GRP_HASH) return;
   const uint8_t* cipher = pay + MC_GRP_HDR_LEN;
-
-  // MAC: HMAC-SHA256 over the ciphertext, key = PSK padded with zeros to 32 bytes, first 2 bytes
-  uint8_t macKey[32] = { 0 };
-  memcpy(macKey, MC_PUBLIC_GRP_KEY, sizeof(MC_PUBLIC_GRP_KEY));
-  uint8_t mac[32];
-  mbedtls_md_hmac(mbedtls_md_info_from_type(MBEDTLS_MD_SHA256), macKey, sizeof(macKey), cipher, cipherLen,
-                  mac);
-  if (mac[0] != pay[1] || mac[1] != pay[2]) return;
 
   uint8_t plain[FRAME_MAX];
   mbedtls_aes_context aes;
   mbedtls_aes_init(&aes);
-  mbedtls_aes_setkey_dec(&aes, MC_PUBLIC_GRP_KEY, 128);
+  mbedtls_aes_setkey_dec(&aes, ch.key, 128);
   for (int i = 0; i < cipherLen; i += 16)
     mbedtls_aes_crypt_ecb(&aes, MBEDTLS_AES_DECRYPT, cipher + i, plain + i);
   mbedtls_aes_free(&aes);
@@ -529,8 +836,17 @@ void msgStorePublic(const uint8_t* buf, int len, const McPacketInfo& info, float
   uint32_t sentTs = (uint32_t)plain[0] | ((uint32_t)plain[1] << 8) | ((uint32_t)plain[2] << 16) |
                     ((uint32_t)plain[3] << 24);
   uint16_t macId = (uint16_t)pay[1] | ((uint16_t)pay[2] << 8);
-  for (int i = 0; i < msgCount; i++)
-    if (msgBuf[i].sentTs == sentTs && msgBuf[i].mac == macId) return;
+  for (int i = 0; i < msgCount; i++) {
+    PublicMsg& d = msgBuf[i];
+    if (d.sentTs != sentTs || d.mac != macId) continue;
+    if (src == MSG_SRC_LORA && !(d.src & MSG_SRC_LORA)) {
+      d.rssi = (int16_t)rssi;
+      d.snr = snr;
+      d.hops = info.path_len;
+    }
+    d.src |= src;
+    return;
+  }
 
   PublicMsg& m = msgBuf[msgHead];
   int n = 0;
@@ -543,6 +859,8 @@ void msgStorePublic(const uint8_t* buf, int len, const McPacketInfo& info, float
   m.rssi = (int16_t)rssi;
   m.snr = snr;
   m.hops = info.path_len;
+  m.src = src;
+  strlcpy(m.chan, ch.name, sizeof(m.chan));
   msgHead = (msgHead + 1) % MSG_BUF_COUNT;
   if (msgCount < MSG_BUF_COUNT) msgCount++;
 }
@@ -880,13 +1198,22 @@ void loopLoRa() {
   float rssi = radio.getRSSI();
   float snr = radio.getSNR();
   McPacketInfo info = parseMcPacket(loraBuf, pktLen);
+  logUnknownHex(loraBuf, pktLen, info.payload_type);
+  bool isGrp = info.payload_type == MC_PAYLOAD_GRP_TXT || info.payload_type == MC_PAYLOAD_GRP_DATA;
+  const NamedKey* ch = grpChannel(loraBuf, pktLen, info);
 
-  char addr[24] = "";
+  char addr[24 + FLT_NAME_MAX] = "";
   mcAddrStr(info, addr, sizeof(addr));
+  addrAddChannel(addr, sizeof(addr), ch);
 
   // Runtime filter
-  const char* filterReason = nullptr;
-  if (cfg.filterMaxHops > 0 && info.path_len > cfg.filterMaxHops)
+  const char* filterReason = mcRejectReason(loraBuf, pktLen);
+  if (filterReason) {
+    // packet MeshCore would discard, reason already set
+  } else if (filterUnknownType && info.payload_type > MC_PAYLOAD_CONTROL &&
+             info.payload_type < MC_PAYLOAD_RAW_CUSTOM)
+    filterReason = "unknown type";
+  else if (cfg.filterMaxHops > 0 && info.path_len > cfg.filterMaxHops)
     filterReason = "hops";
   else if (cfg.filterMinRssi != 0 && rssi < cfg.filterMinRssi)
     filterReason = "RSSI low";
@@ -912,11 +1239,17 @@ void loopLoRa() {
         filterReason = "advert sensor";
     }
   }
-  // Filter B: Scope-GRP
-  else if (cfg.filterRequireScopeGrp &&
-           (info.payload_type == MC_PAYLOAD_GRP_TXT || info.payload_type == MC_PAYLOAD_GRP_DATA) &&
-           info.route_type != MC_ROUTE_TRANSPORT_FLOOD && info.route_type != MC_ROUTE_TRANSPORT_DIRECT)
+  // Filter B: Scope-GRP (transport code 0000 = no scope)
+  else if (cfg.filterRequireScopeGrp && isGrp && info.transport_code == 0)
     filterReason = "no scope";
+  // Filter C: scope whitelist
+  else if (!scopeAllowed(loraBuf, pktLen, info))
+    filterReason = "scope";
+  // Filter D: group channels
+  else if (isGrp && ch == &MC_PUBLIC_GRP && grpBlockPublic)
+    filterReason = "public ch";
+  else if (isGrp && !ch && grpBlockOther)
+    filterReason = "other ch";
 
   // Display info: e.g. "FLOOD RESP 69->d8 (3)"
   {
@@ -930,6 +1263,9 @@ void loopLoRa() {
     else if (info.src_hash != 0xFF)
       snprintf(dispBuf, sizeof(dispBuf), "%s %s %02x (%d)", rn, mcTypeName(info.payload_type), info.src_hash,
                info.path_len);
+    else if (info.next_hash != 0xFF)
+      snprintf(dispBuf, sizeof(dispBuf), "%s %s >%02x (%d)", rn, mcTypeName(info.payload_type),
+               info.next_hash, info.path_len);
     else
       snprintf(dispBuf, sizeof(dispBuf), "%s %s (%d)", rn, mcTypeName(info.payload_type), info.path_len);
     loraLastInfo = String(dispBuf);
@@ -945,7 +1281,8 @@ void loopLoRa() {
              info.path_len, addr, filterReason);
     logLine(pktLogBuf);
   } else {
-    if (info.payload_type == MC_PAYLOAD_GRP_TXT) msgStorePublic(loraBuf, pktLen, info, rssi, snr);
+    if (ch && info.payload_type == MC_PAYLOAD_GRP_TXT)
+      msgStoreGroup(loraBuf, pktLen, info, *ch, rssi, snr, MSG_SRC_LORA);
     const char* tag = (cfg.bridgeMode == 1)   ? "[LoRa->TCP]"
                       : (cfg.bridgeMode == 2) ? "[LoRa->SRV]"
                                               : "[LoRa RX ] ";
@@ -1369,9 +1706,15 @@ void serverLoop() {
     switch (srvRxType) {
     case FRAME_TYPE_LORA: {
       McPacketInfo info = parseMcPacket(srvRxBuf, srvRxExpect);
-      char addr[24] = "";
+      logUnknownHex(srvRxBuf, srvRxExpect, info.payload_type);
+      bool isGrp = info.payload_type == MC_PAYLOAD_GRP_TXT || info.payload_type == MC_PAYLOAD_GRP_DATA;
+      const NamedKey* ch = grpChannel(srvRxBuf, srvRxExpect, info);
+      if (ch && info.payload_type == MC_PAYLOAD_GRP_TXT)
+        msgStoreGroup(srvRxBuf, srvRxExpect, info, *ch, 0, 0, MSG_SRC_TCP);
+      char addr[24 + FLT_NAME_MAX] = "";
       mcAddrStr(info, addr, sizeof(addr));
-      char srvLogBuf[96];
+      addrAddChannel(addr, sizeof(addr), ch);
+      char srvLogBuf[128];
       ledBlink(4); // TCP RX
 
       // Filter A: ADVERT
@@ -1394,15 +1737,21 @@ void serverLoop() {
         }
       }
       // Filter B: Scope-GRP
-      else if (cfg.filterRequireScopeGrp &&
-               (info.payload_type == MC_PAYLOAD_GRP_TXT || info.payload_type == MC_PAYLOAD_GRP_DATA) &&
-               info.route_type != MC_ROUTE_TRANSPORT_FLOOD && info.route_type != MC_ROUTE_TRANSPORT_DIRECT)
+      else if (cfg.filterRequireScopeGrp && isGrp && info.transport_code == 0)
         srvFilterReason = "no scope";
+      // Filter C: scope whitelist
+      else if (!scopeAllowed(srvRxBuf, srvRxExpect, info))
+        srvFilterReason = "scope";
+      // Filter D: group channels
+      else if (isGrp && ch == &MC_PUBLIC_GRP && grpBlockPublic)
+        srvFilterReason = "public ch";
+      else if (isGrp && !ch && grpBlockOther)
+        srvFilterReason = "other ch";
 
       if (srvFilterReason) {
-        snprintf(srvLogBuf, sizeof(srvLogBuf), "[TCP->LoRa] %-8s %-8s %3dB%s  -> %s",
-                 mcRouteName(info.route_type), mcTypeName(info.payload_type), srvRxExpect, addr,
-                 srvFilterReason);
+        snprintf(srvLogBuf, sizeof(srvLogBuf), "[TCP->LoRa] %-8s %-8s %3dB  hops=%d%s  -> %s",
+                 mcRouteName(info.route_type), mcTypeName(info.payload_type), srvRxExpect, info.path_len,
+                 addr, srvFilterReason);
         logLine(srvLogBuf);
         radio.startReceive();
         break;
@@ -1411,44 +1760,56 @@ void serverLoop() {
       // 1. Consecutive-hop loop (path-based, FLOOD only)
       uint8_t consecHash = 0xFF;
       if (cfg.loopDetectConsecHops >= 2 && checkConsecHops(srvRxBuf, srvRxExpect, info, &consecHash)) {
-        snprintf(srvLogBuf, sizeof(srvLogBuf), "[TCP->LoRa] %-8s %-8s %3dB%s  -> consec (%02xx%d)",
-                 mcRouteName(info.route_type), mcTypeName(info.payload_type), srvRxExpect, addr, consecHash,
-                 cfg.loopDetectConsecHops);
+        snprintf(srvLogBuf, sizeof(srvLogBuf), "[TCP->LoRa] %-8s %-8s %3dB  hops=%d%s  -> consec (%02xx%d)",
+                 mcRouteName(info.route_type), mcTypeName(info.payload_type), srvRxExpect, info.path_len,
+                 addr, consecHash, cfg.loopDetectConsecHops);
         logLine(srvLogBuf);
         radio.startReceive();
         break;
       }
       // 2. CRC-based loop (content duplicate)
       if (loopDetectCheck(loopTxCache, loopTxIdx, srvRxBuf, srvRxExpect)) {
-        snprintf(srvLogBuf, sizeof(srvLogBuf), "[TCP->LoRa] %-8s %-8s %3dB%s  -> dup",
-                 mcRouteName(info.route_type), mcTypeName(info.payload_type), srvRxExpect, addr);
+        snprintf(srvLogBuf, sizeof(srvLogBuf), "[TCP->LoRa] %-8s %-8s %3dB  hops=%d%s  -> dup",
+                 mcRouteName(info.route_type), mcTypeName(info.payload_type), srvRxExpect, info.path_len,
+                 addr);
         logLine(srvLogBuf);
         radio.startReceive();
         break;
       }
       // 3. Payload-Dedup
       if (payloadDedupCheck(payloadTxCache, payloadTxIdx, srvRxBuf, srvRxExpect, info)) {
-        snprintf(srvLogBuf, sizeof(srvLogBuf), "[TCP->LoRa] %-8s %-8s %3dB%s  -> payload-dup",
-                 mcRouteName(info.route_type), mcTypeName(info.payload_type), srvRxExpect, addr);
+        snprintf(srvLogBuf, sizeof(srvLogBuf), "[TCP->LoRa] %-8s %-8s %3dB  hops=%d%s  -> payload-dup",
+                 mcRouteName(info.route_type), mcTypeName(info.payload_type), srvRxExpect, info.path_len,
+                 addr);
         logLine(srvLogBuf);
         radio.startReceive();
         break;
       }
-      snprintf(srvLogBuf, sizeof(srvLogBuf), "[TCP->LoRa] %-8s %-8s %3dB%s", mcRouteName(info.route_type),
-               mcTypeName(info.payload_type), srvRxExpect, addr);
+      snprintf(srvLogBuf, sizeof(srvLogBuf), "[TCP->LoRa] %-8s %-8s %3dB  hops=%d%s",
+               mcRouteName(info.route_type), mcTypeName(info.payload_type), srvRxExpect, info.path_len, addr);
       logLine(srvLogBuf);
-      float dutyNow = dutyGetPct();
-      if (cfg.dutyCycleMaxPct > 0.0f && dutyNow >= cfg.dutyCycleMaxPct) {
-        logLine(String("[DUTY] TX blocked: ") + dutyNow + "%");
+      if (cfg.dutyCycleMaxPct > 0.0f && !dutyTxAllowed()) {
+        logLine(String("[DUTY] TX blocked: ") + dutyGetPct() + "%, budget " + dutyBudgetMs + " ms");
+        statAdd(statBlocked, info.payload_type, 1);
         radio.startReceive();
         break;
+      }
+      if (cfg.dutyCycleMaxPct > 0.0f && loadShedding) {
+        float usedPct = dutyBudgetUsedPct();
+        if (loadShedSkip(info.payload_type, usedPct)) {
+          logLine(String("[DUTY] Load shedding: ") + mcTypeName(info.payload_type) + " skipped (budget " +
+                  (int)usedPct + "% used)");
+          statAdd(statShed, info.payload_type, 1);
+          radio.startReceive();
+          break;
+        }
       }
       // Handle pending RX before TX – prevents a race between loopLoRa() and transmit()
       if (loraReceived) loopLoRa();
       radio.standby();
       dutyTxBegin();
       int txErr = loraTransmit(srvRxBuf, srvRxExpect);
-      dutyTxEnd();
+      dutyTxEnd(info.payload_type);
       loraReceived = false; // discard spurious TX-DONE ISR / FIFO echo
       if (txErr != RADIOLIB_ERR_NONE)
         logLine(String("[LoRa] TX error: ") + txErr);
@@ -1572,25 +1933,40 @@ void tcpLoop() {
     switch (rxType) {
     case FRAME_TYPE_LORA: {
       McPacketInfo info = parseMcPacket(rxBuf, rxExpect);
-      char addr[24] = "";
+      logUnknownHex(rxBuf, rxExpect, info.payload_type);
+      const NamedKey* ch = grpChannel(rxBuf, rxExpect, info);
+      if (ch && info.payload_type == MC_PAYLOAD_GRP_TXT)
+        msgStoreGroup(rxBuf, rxExpect, info, *ch, 0, 0, MSG_SRC_TCP);
+      char addr[24 + FLT_NAME_MAX] = "";
       mcAddrStr(info, addr, sizeof(addr));
-      char tcpLogBuf[96];
-      snprintf(tcpLogBuf, sizeof(tcpLogBuf), "[TCP->LoRa] %-8s %-8s %3dB%s", mcRouteName(info.route_type),
-               mcTypeName(info.payload_type), rxExpect, addr);
+      addrAddChannel(addr, sizeof(addr), ch);
+      char tcpLogBuf[128];
+      snprintf(tcpLogBuf, sizeof(tcpLogBuf), "[TCP->LoRa] %-8s %-8s %3dB  hops=%d%s",
+               mcRouteName(info.route_type), mcTypeName(info.payload_type), rxExpect, info.path_len, addr);
       logLine(tcpLogBuf);
       ledBlink(4);
-      float dutyNow = dutyGetPct();
-      if (cfg.dutyCycleMaxPct > 0.0f && dutyNow >= cfg.dutyCycleMaxPct) {
-        logLine(String("[DUTY] TX blocked: ") + dutyNow + "%");
+      if (cfg.dutyCycleMaxPct > 0.0f && !dutyTxAllowed()) {
+        logLine(String("[DUTY] TX blocked: ") + dutyGetPct() + "%, budget " + dutyBudgetMs + " ms");
+        statAdd(statBlocked, info.payload_type, 1);
         radio.startReceive();
         break;
+      }
+      if (cfg.dutyCycleMaxPct > 0.0f && loadShedding) {
+        float usedPct = dutyBudgetUsedPct();
+        if (loadShedSkip(info.payload_type, usedPct)) {
+          logLine(String("[DUTY] Load shedding: ") + mcTypeName(info.payload_type) + " skipped (budget " +
+                  (int)usedPct + "% used)");
+          statAdd(statShed, info.payload_type, 1);
+          radio.startReceive();
+          break;
+        }
       }
       // Handle pending RX before TX – prevents a race between loopLoRa() and transmit()
       if (loraReceived) loopLoRa();
       radio.standby();
       dutyTxBegin();
       int txErr = loraTransmit(rxBuf, rxExpect);
-      dutyTxEnd();
+      dutyTxEnd(info.payload_type);
       loraReceived = false; // discard spurious TX-DONE ISR / FIFO echo
       if (txErr != RADIOLIB_ERR_NONE)
         logLine(String("[LoRa] TX error: ") + txErr);
@@ -1954,7 +2330,7 @@ void setup() {
     serverBegin();
   }
 
-  dutyWindowStart = millis();
+  dutyBegin();
 #ifdef HAS_DISPLAY
   displayPower(true);
 #endif

@@ -18,6 +18,7 @@
  *   GET/POST /system  -> LED, Display, Duty Cycle, WDT
  *   GET/POST /filter  -> Receive filters
  *   GET/POST /auth    -> Web authentication
+ *   GET      /airtime -> LoRa TX statistics per packet type
  *   GET      /messages-> Public channel messages
  *   GET      /msgdata -> Public channel messages raw data (XHR)
  *   GET      /log     -> Log
@@ -35,6 +36,24 @@
 
 // Defined in meshbridge.ino: allow the server to change SF/CR/BW remotely
 extern bool remoteLoraAllow;
+// Defined in meshbridge.ino: skip low-priority packets when the duty cycle budget runs low
+extern bool loadShedding;
+extern bool filterUnknownType;
+extern String scopeListStr;
+extern String hashtagListStr;
+extern bool grpBlockPublic;
+extern bool grpBlockOther;
+void applyNameLists();
+
+// Defined in meshbridge.ino: airtime statistics per payload type
+#define AIRTIME_TX_COUNT 0 // transmitted packets
+#define AIRTIME_TX_MS    1 // transmit time (ms)
+#define AIRTIME_SHED     2 // skipped by load shedding
+#define AIRTIME_BLOCKED  3 // blocked by duty cycle limit
+float airtimeStat(uint8_t kind, uint8_t payloadType, bool sinceBoot);
+float dutyBudgetUsedPct();
+float dutyGetPct();
+const char* mcTypeName(uint8_t pt);
 
 // --- Callbacks --------------------------------------------------------------
 struct WebCallbacks {
@@ -107,6 +126,7 @@ input:focus,select:focus{outline:none;border-color:var(--accent)}
 .btn-danger:hover{background:var(--danger-hover);border-color:var(--danger-hover)}
 .btn-secondary{background:var(--border);border-color:var(--border);color:var(--text-strong)}
 .btn-secondary:hover{background:var(--text-mute)}
+.btn.btn-done,.btn.btn-done:hover{background:var(--ok);border-color:var(--ok);color:#1a1d21}
 .ok{background:rgba(34,197,94,.1);border:1px solid var(--ok);color:var(--ok);padding:8px 12px;font-size:.82rem;margin-bottom:12px}
 .err{background:rgba(239,68,68,.1);border:1px solid var(--err);color:var(--err);padding:8px 12px;font-size:.82rem;margin-bottom:12px}
 #logbox{background:var(--bg-log);border:1px solid var(--border);padding:10px;font-family:Consolas,monospace;font-size:.78rem;line-height:1.5;height:480px;overflow-y:auto;white-space:pre-wrap;word-break:break-all;color:#a0a6ad}
@@ -124,6 +144,22 @@ strong{color:var(--text-strong)}
 .badge{display:inline-block;padding:1px 7px;border-radius:2px;font-size:.7rem;font-weight:600;text-transform:uppercase;letter-spacing:.5px}
 .badge-ok{background:var(--ok);color:#1a1d21}.badge-warn{background:var(--warn);color:#1a1d21}.badge-off{background:var(--border);color:var(--text-mute)}
 a.back{color:var(--accent);text-decoration:none;font-size:.82rem;display:inline-block;margin-top:10px}
+a.btn{text-decoration:none;display:inline-block}
+.barlbl{font-size:.72rem;color:var(--text-mute);text-transform:uppercase;letter-spacing:.4px;margin-top:10px}
+.panel-body>.barlbl:first-child{margin-top:0}
+.bar{display:flex;height:22px;border:1px solid var(--border);background:var(--bg-input);overflow:hidden;margin:4px 0 2px}
+.bar div{height:100%}
+.sw{display:inline-block;width:10px;height:10px;margin-right:6px;vertical-align:-1px}
+table.leg{margin-top:12px}
+table.leg th{font-size:.7rem;color:var(--text-mute);text-transform:uppercase;font-weight:500;padding:4px 10px;text-align:right;border-bottom:1px solid var(--border)}
+table.leg th:first-child{text-align:left}
+table.leg td{text-align:right}
+table.leg td:first-child{width:auto;text-align:left;text-transform:none;letter-spacing:0;font-family:Consolas,monospace;color:var(--text-strong)}
+.budget{position:relative;height:14px;background:var(--bg-input);border:1px solid var(--border);margin-top:4px}
+.budget .fill{height:100%;background:var(--accent)}
+.budget .mk{position:absolute;top:-3px;bottom:-3px;width:2px;background:var(--text-mute)}
+.mkl{position:relative;height:14px;font-size:.68rem;color:var(--text-dim)}
+.mkl span{position:absolute;transform:translateX(-50%);white-space:nowrap}
 </style>
 )css";
 
@@ -146,6 +182,7 @@ static String buildHeader(const char* deviceName, const char* active) {
     h += "</a>";
   };
   a("/",       "Status");
+  a("/airtime", "Airtime");
   a("/wifi",   "WiFi");
   a("/lora",   "LoRa");
   a("/bridge", "Bridge");
@@ -501,7 +538,9 @@ inline void setupWebRoutes(WebServer &srv, Settings &cfg, WebCallbacks &cb) {
          "<div class='panel'><div class='panel-title'>Duty Cycle</div><div class='panel-body'>"
          "<label>Limit (%, 0 = disabled)</label>"
          "<input type='text' name='duty'" + valn(cfg.dutyCycleMaxPct, 1) + ">"
-         "<p class='hint'>EU868 SRD: 1% - recommended: 1.0-10.0</p>"
+         "<div class='toggle' style='margin-top:12px'><input type='checkbox' name='lshed'" + chk(loadShedding) + ">"
+         "<span>Load shedding</span></div>"
+         "<p class='hint'>When the duty cycle budget is 50% used, adverts are no longer sent; from 85%, group messages and RAW_CUSTOM. Direct messages, ACK and PATH are sent until the budget is exhausted. Only active with a duty cycle limit.</p>"
          "</div></div>"
          "<div class='panel'><div class='panel-title'>Watchdog</div><div class='panel-body'>"
          "<label>Timeout (seconds, 10-300)</label>"
@@ -518,12 +557,110 @@ inline void setupWebRoutes(WebServer &srv, Settings &cfg, WebCallbacks &cb) {
     cfg.ledBlinkMs      = constrain((int)srv.arg("ledblink").toInt(), 10, 5000);
     cfg.displayTimeout  = max(0, (int)srv.arg("dispto").toInt());
     cfg.dutyCycleMaxPct = srv.arg("duty").toFloat();
+    loadShedding        = srv.hasArg("lshed");
     cfg.wdtTimeoutS     = constrain(srv.arg("wdt").toInt(), 10, 300);
     cb.onSave();
     srv.send(200, "text/html", htmlPage(
       "<div class='ok'>&#10003; System saved.</div><a class='back' href='/system'>&larr; Back</a>",
       cfg.deviceName, "System"));
     cb.onSystemChange();
+  });
+
+  // GET /airtime  (?p=boot: since boot, otherwise last hour)
+  srv.on("/airtime", HTTP_GET, [&srv, &cfg]() {
+    if (!checkAuth(srv, cfg)) return;
+    bool boot = srv.arg("p") == "boot";
+    // Display order grouped like load shedding: advert, group/raw, direct, ack/path, other
+    static const uint8_t order[16] = { 4, 5, 6, 15, 2, 0, 1, 7, 3, 8, 10, 9, 11, 12, 13, 14 };
+    // Colour per payload type (index = type)
+    static const char* const color[16] = {
+      "#4ade80", "#86efac", "#16a34a", "#a855f7", "#e0912f", "#3b82f6", "#93c5fd", "#bbf7d0",
+      "#c084fc", "#9ca3af", "#e9d5ff", "#6b7280", "#d1d5db", "#d1d5db", "#d1d5db", "#1d4ed8" };
+    auto typeName = [](uint8_t t) {
+      const char* n = mcTypeName(t);
+      return strcmp(n, "?") == 0 ? String("0x") + String(t, HEX) : String(n);
+    };
+    float cnt[16], ms[16], totCnt = 0, totMs = 0;
+    for (uint8_t t = 0; t < 16; t++) {
+      cnt[t] = airtimeStat(AIRTIME_TX_COUNT, t, boot);
+      ms[t]  = airtimeStat(AIRTIME_TX_MS, t, boot);
+      totCnt += cnt[t];
+      totMs  += ms[t];
+    }
+    auto bar = [&](const float* v, float tot) {
+      String s = "<div class='bar'>";
+      for (uint8_t i = 0; i < 16; i++) {
+        uint8_t t = order[i];
+        if (v[t] <= 0.0f || tot <= 0.0f) continue;
+        s += String("<div title='") + typeName(t) + "' style='width:" + String(v[t] / tot * 100.0f, 2) +
+             "%;background:" + color[t] + "'></div>";
+      }
+      return s + "</div>";
+    };
+    auto dropped = [&](uint8_t kind) {
+      String s;
+      for (uint8_t i = 0; i < 16; i++) {
+        uint8_t t = order[i];
+        int n = (int)(airtimeStat(kind, t, boot) + 0.5f);
+        if (n <= 0) continue;
+        if (s.length() > 0) s += ", ";
+        s += typeName(t) + " " + n;
+      }
+      return s.length() > 0 ? s : String("none");
+    };
+    const char* period = boot ? "since boot" : "last hour";
+
+    String b = pageHead("Airtime", (String("LoRa TX by packet type &middot; ") + period).c_str());
+    b += String("<div class='toolbar'>"
+                "<a class='btn") + (boot ? " btn-secondary" : "") + "' href='/airtime'>Last hour</a>"
+         "<a class='btn" + (boot ? "" : " btn-secondary") + "' href='/airtime?p=boot'>Since boot</a></div>";
+
+    // Duty cycle budget (only with a duty cycle limit)
+    if (cfg.dutyCycleMaxPct > 0.0f) {
+      float used = dutyBudgetUsedPct();
+      b += "<div class='panel'><div class='panel-title'>Duty cycle budget</div><div class='panel-body'>"
+           "<div class='barlbl'>Budget used: " + String(used, 0) + " % &middot; TX last hour: " +
+           String(dutyGetPct(), 1) + " % of " + String(cfg.dutyCycleMaxPct, 1) + " % limit</div>"
+           "<div class='budget'><div class='fill' style='width:" + String(used, 1) + "%'></div>";
+      if (loadShedding) {
+        b += "<div class='mk' style='left:" + String(LOAD_SHED_ADVERT_PCT) + "%'></div>"
+             "<div class='mk' style='left:" + String(LOAD_SHED_GROUP_PCT) + "%'></div></div>"
+             "<div class='mkl'><span style='left:" + String(LOAD_SHED_ADVERT_PCT) + "%'>" +
+             String(LOAD_SHED_ADVERT_PCT) + " % adverts off</span>"
+             "<span style='left:" + String(LOAD_SHED_GROUP_PCT) + "%'>" + String(LOAD_SHED_GROUP_PCT) +
+             " % group off</span></div>";
+      } else {
+        b += "</div>";
+      }
+      b += "</div></div>";
+    }
+
+    // Transmitted packets
+    b += String("<div class='panel'><div class='panel-title'>Transmitted packets (") + period +
+         ")</div><div class='panel-body'>";
+    if (totCnt < 0.5f) {
+      b += "<p class='hint'>No transmissions yet.</p>";
+    } else {
+      b += "<div class='barlbl'>Airtime share</div>" + bar(ms, totMs);
+      b += "<div class='barlbl'>Packet count share</div>" + bar(cnt, totCnt);
+      b += "<table class='leg'><tr><th>Type</th><th>Packets</th><th>Airtime</th><th>Share</th></tr>";
+      for (uint8_t i = 0; i < 16; i++) {
+        uint8_t t = order[i];
+        if (cnt[t] <= 0.0f) continue;
+        b += String("<tr><td><span class='sw' style='background:") + color[t] + "'></span>" + typeName(t) +
+             "</td><td>" + (int)(cnt[t] + 0.5f) + "</td><td>" + String(ms[t] / 1000.0f, 1) + " s</td><td>" +
+             String(totMs > 0.0f ? ms[t] / totMs * 100.0f : 0.0f, 1) + " %</td></tr>";
+      }
+      b += String("<tr><td><b>Total</b></td><td>") + (int)(totCnt + 0.5f) + "</td><td>" +
+           String(totMs / 1000.0f, 1) + " s</td><td>100 %</td></tr></table>";
+    }
+    if (loadShedding) b += "<p class='hint'>Skipped by load shedding: " + dropped(AIRTIME_SHED) + "</p>";
+    if (cfg.dutyCycleMaxPct > 0.0f)
+      b += "<p class='hint'>Blocked by duty cycle limit: " + dropped(AIRTIME_BLOCKED) + "</p>";
+    b += "</div></div>";
+    b += "<script>setTimeout(()=>location.reload(),30000);</script>";
+
+    srv.send(200, "text/html", htmlPage(b, cfg.deviceName, "Airtime"));
   });
 
   // GET /filter
@@ -542,6 +679,8 @@ inline void setupWebRoutes(WebServer &srv, Settings &cfg, WebCallbacks &cb) {
          "<input type='number' name='minsnr' min='-999' max='50'" + vali(cfg.filterMinSnr) + ">"
          "<p class='hint'>RSSI: &gt;-85 good &middot; &gt;-100 fair &middot; &gt;-115 weak<br>"
          "SNR: &gt;+5 good &middot; 0 marginal &middot; &lt;-10 bad (SF8 ~-10 dB)</p>"
+         "<div class='toggle' style='margin-top:12px'><input type='checkbox' name='fblkunk'" + chk(filterUnknownType) + ">"
+         "<span>Block payload types not defined by MeshCore (0x0C&ndash;0x0E)</span></div>"
          "</div></div>"
          "<div class='panel'><div class='panel-title'>ADVERT-Filter</div><div class='panel-body'>"
          "<div class='toggle'><input type='checkbox' name='fblkzero'" + chk(cfg.filterBlockZerohopAdvert) + ">"
@@ -558,6 +697,16 @@ inline void setupWebRoutes(WebServer &srv, Settings &cfg, WebCallbacks &cb) {
          "<div class='toggle'><input type='checkbox' name='fscopegrp'" + chk(cfg.filterRequireScopeGrp) + ">"
          "<span>Block GRP_TXT &amp; GRP_DATA without transport scope</span></div>"
          "<p class='hint'>Only group messages with a transport scope (region) are forwarded.</p>"
+         "<label>Allowed scopes (comma separated, max. 8, empty = all)</label>"
+         "<input type='text' name='scopes' maxlength='" + String(FLT_LIST_STR_MAX) + "'" + val(scopeListStr.c_str()) + ">"
+         "</div></div>"
+         "<div class='panel'><div class='panel-title'>Group filter</div><div class='panel-body'>"
+         "<div class='toggle'><input type='checkbox' name='gblkpub'" + chk(grpBlockPublic) + ">"
+         "<span>Block public channel</span></div>"
+         "<div class='toggle'><input type='checkbox' name='gblkoth'" + chk(grpBlockOther) + ">"
+         "<span>Block other groups (private or not listed)</span></div>"
+         "<label>Hashtag channels (comma separated, max. 8)</label>"
+         "<input type='text' name='hashtags' maxlength='" + String(FLT_LIST_STR_MAX) + "'" + val(hashtagListStr.c_str()) + ">"
          "</div></div>"
          "<button type='submit' class='btn'>Save</button></form>";
     srv.send(200, "text/html", htmlPage(b, cfg.deviceName, "Filter"));
@@ -576,6 +725,12 @@ inline void setupWebRoutes(WebServer &srv, Settings &cfg, WebCallbacks &cb) {
     cfg.filterBlockAdvertRoom     = srv.hasArg("fblkroom");
     cfg.filterBlockAdvertSensor   = srv.hasArg("fblksens");
     cfg.filterRequireScopeGrp     = srv.hasArg("fscopegrp");
+    filterUnknownType             = srv.hasArg("fblkunk");
+    grpBlockPublic                = srv.hasArg("gblkpub");
+    grpBlockOther                 = srv.hasArg("gblkoth");
+    scopeListStr                  = srv.arg("scopes");
+    hashtagListStr                = srv.arg("hashtags");
+    applyNameLists();
     cb.onSave();
     srv.send(200, "text/html", htmlPage(
       "<div class='ok'>&#10003; Filter saved.</div><a class='back' href='/filter'>&larr; Back</a>",
@@ -613,8 +768,8 @@ inline void setupWebRoutes(WebServer &srv, Settings &cfg, WebCallbacks &cb) {
   // GET /messages
   srv.on("/messages", HTTP_GET, [&srv, &cfg]() {
     if (!checkAuth(srv, cfg)) return;
-    String b = pageHead("Public messages", "");
-    b += "<div class='panel'><div class='panel-title'><span>Public channel</span></div>"
+    String b = pageHead("Channel messages", "");
+    b += "<div class='panel'>"
          "<div class='panel-body' style='padding:0'><div id='msgbox'><div class='msgcard msgmeta'>Loading...</div></div></div>"
          "</div>"
          "<script>"
@@ -639,13 +794,13 @@ f();setInterval(f,3000);
   });
 
   // GET /msgdata - one line per message "meta<TAB>text", newest first
-  // (text never contains a tab: msgStorePublic() replaces control characters)
+  // (text never contains a tab: msgStoreGroup() replaces control characters)
   srv.on("/msgdata", HTTP_GET, [&srv, &cfg]() {
     if (!checkAuth(srv, cfg)) return;
     extern PublicMsg msgBuf[];
     extern int msgHead, msgCount;
     String out = "";
-    char line[MSG_TEXT_MAX + 64];
+    char line[MSG_TEXT_MAX + FLT_NAME_MAX + 80];
     for (int i = 0; i < msgCount; i++) {
       const PublicMsg &m = msgBuf[(msgHead - 1 - i + MSG_BUF_COUNT) % MSG_BUF_COUNT];
       uint32_t age = (millis() - m.rxMs) / 1000;
@@ -653,7 +808,11 @@ f();setInterval(f,3000);
       if (age < 60)        snprintf(ageStr, sizeof(ageStr), "%lus", (unsigned long)age);
       else if (age < 3600) snprintf(ageStr, sizeof(ageStr), "%lum", (unsigned long)(age / 60));
       else                 snprintf(ageStr, sizeof(ageStr), "%luh", (unsigned long)(age / 3600));
-      snprintf(line, sizeof(line), "%s ago · RSSI %d · SNR %.1f · hops %d\t%s\n", ageStr, m.rssi, m.snr, m.hops, m.text);
+      if (m.src & MSG_SRC_LORA)
+        snprintf(line, sizeof(line), "%s ago · %s · RSSI %d · SNR %.1f · hops %d · %s\t%s\n", ageStr,
+                 (m.src & MSG_SRC_TCP) ? "LoRa + TCP" : "LoRa", m.rssi, m.snr, m.hops, m.chan, m.text);
+      else
+        snprintf(line, sizeof(line), "%s ago · TCP · hops %d · %s\t%s\n", ageStr, m.hops, m.chan, m.text);
       out += line;
     }
     srv.send(200, "text/plain", out);
@@ -666,9 +825,8 @@ f();setInterval(f,3000);
     b += "<div class='panel'><div class='panel-title'><span>Output</span>"
          "<div class='toolbar' style='margin:0'>"
          "<button onclick='clearLog()' class='btn btn-danger'>&#128465; Clear</button>"
-         "<button onclick='copyLog()' class='btn btn-secondary'>&#128203; Copy</button>"
+         "<button onclick='copyLog(this)' class='btn btn-secondary'>&#128203; Copy</button>"
          "<label class='toggle' style='margin:0'><input type='checkbox' id='autoscroll' checked><span>Auto-Scroll</span></label>"
-         "<span id='copymsg' style='color:var(--ok);display:none;font-size:.75rem'>Copied!</span>"
          "</div></div>"
          "<div class='panel-body' style='padding:0'><div id='logbox' style='border:none'>Loading...</div></div>"
          "</div>"
@@ -677,7 +835,11 @@ f();setInterval(f,3000);
          "function f(){fetch('/logdata').then(r=>r.text()).then(t=>{lb.textContent=t;if(as.checked)lb.scrollTop=lb.scrollHeight;}).catch(()=>{});}"
          "f();setInterval(f,2000);"
          "function clearLog(){if(!confirm('Clear log?'))return;fetch('/logclear',{method:'POST'}).then(()=>{lb.textContent='';});}"
-         "function copyLog(){navigator.clipboard.writeText(lb.textContent).then(()=>{var m=document.getElementById('copymsg');m.style.display='inline';setTimeout(()=>m.style.display='none',2000);});}"
+         // The frontend is served over plain HTTP, where navigator.clipboard is not available:
+         // copy via a hidden textarea and execCommand instead
+         "function copyLog(btn){var a=document.createElement('textarea');a.value=lb.textContent;a.style.position='fixed';a.style.opacity='0';"
+         "document.body.appendChild(a);a.select();var ok=false;try{ok=document.execCommand('copy');}catch(e){}a.remove();"
+         "if(ok){btn.classList.add('btn-done');setTimeout(()=>btn.classList.remove('btn-done'),1500);}}"
          "</script>";
     srv.send(200, "text/html", htmlPage(b, cfg.deviceName, "Log"));
   });

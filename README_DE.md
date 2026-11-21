@@ -28,12 +28,12 @@ Konfiguration, Status und Log laufen über ein eingebautes Web-Frontend. Das Fro
 - **Automatischer Wiederaufbau** der TCP-Verbindung mit exponentiellem Backoff (5 s bis 5 min)
 - **Heartbeat** in beide Richtungen mit Statusdaten (Uptime, freier Heap, LoRa-RSSI/SNR, WLAN-RSSI, Duty Cycle, Firmware-Version, LoRa-SF/CR/BW)
 - **Loop-Erkennung** (Konsekutiv-Hops und CRC-Duplikate) und **Payload-Deduplizierung** im Server-Modus
-- **Empfangsfilter** nach Hop-Anzahl, RSSI, SNR, ADVERT-Typ, ADVERT-Hops und Transport-Scope
+- **Empfangsfilter** nach Hop-Anzahl, RSSI, SNR, Pakettyp, ADVERT-Typ, ADVERT-Hops, Transport-Scope und Gruppenkanal
 - **Duty-Cycle-Begrenzung** für die Sendezeit (Fenster: 1 Stunde)
 - **WLAN mit bis zu drei Netzen** und automatischem Access-Point als Fallback
 - **Web-Frontend** mit optionalem Passwortschutz (HTTP Basic Auth, Benutzer `admin`)
 - **Log** im Ringpuffer, im Browser einsehbar
-- **Public-Channel-Nachrichten**, per LoRa empfangen, im Browser einsehbar
+- **Kanal-Nachrichten** (Public-Channel und Hashtag-Kanäle), per LoRa empfangen, im Browser einsehbar
 - **Watchdog**, Status-LED und (Heltec) OLED-Display mit Auto-Off
 
 ## Topologie
@@ -110,13 +110,14 @@ Das Frontend läuft auf Port 80. Der Hostname im WLAN wird aus dem Gerätenamen 
 | Seite | Inhalt |
 |---|---|
 | `/` | Status und Neustart |
+| `/airtime` | Gesendete LoRa-Pakete je Pakettyp (letzte Stunde / seit Neustart) |
 | `/wifi` | bis zu drei WLAN-Netze, Access-Point |
 | `/lora` | Frequenz, SF, Bandbreite, Coding Rate, Leistung, RX-Boosted-Gain |
 | `/bridge` | Modus (aus / Client / Server), Host, Ports, Gerätename, Remote-LoRa-Änderungen, Loop-Erkennung, Payload-Dedup |
-| `/system` | LED, Display, Duty Cycle, Watchdog |
+| `/system` | LED, Display, Duty Cycle, Load Shedding, Watchdog |
 | `/filter` | Empfangsfilter |
 | `/auth` | Passwortschutz des Frontends |
-| `/messages` | Public-Channel-Nachrichten (live) |
+| `/messages` | Nachrichten aus Public- und Hashtag-Kanälen (live) |
 | `/log` | Log (live), Log leeren |
 
 Änderungen an WLAN-, LoRa- und Bridge-Einstellungen werden nach dem Speichern ohne Neustart angewendet. Die Einstellungen liegen im NVS-Flash des ESP32.
@@ -140,6 +141,7 @@ Das Frontend läuft auf Port 80. Der Hostname im WLAN wird aus dem Gerätenamen 
 | Filter | alle | deaktiviert |
 | LED | Modus / Blinkdauer | 3 (LoRa RX+TX) / 100 ms |
 | Duty Cycle | Maximum | 10 % |
+| Duty Cycle | Load Shedding | aus |
 | Watchdog | Timeout | 60 s |
 | Display | Auto-Off | 0 (dauerhaft an) |
 | Web-Auth | aktiv / Passwort | aus / `meshbridge` |
@@ -152,7 +154,7 @@ Die Präambel-Länge wird wie bei MeshCore aus dem Spreading Factor abgeleitet: 
 
 - **Deaktiviert:** nur LoRa-Empfang, Anzeige und Log.
 - **Client:** verbindet sich mit dem Server, schickt empfangene LoRa-Pakete dorthin und sendet vom Server erhaltene Pakete per LoRa aus.
-- **Server:** wie der Client, zusätzlich mit Loop-Erkennung, Payload-Dedup und den ADVERT- und Scope-Filtern in beiden Richtungen.
+- **Server:** wie der Client, zusätzlich mit Loop-Erkennung, Payload-Dedup und den ADVERT-, Scope- und Gruppenfiltern in beiden Richtungen.
 
 ### Empfangsfilter
 
@@ -161,6 +163,9 @@ Allgemeine Filter (nur auf dem LoRa-Empfangspfad):
 - maximale Hop-Anzahl
 - minimaler und maximaler RSSI
 - minimaler SNR
+- von MeshCore nicht definierte Pakettypen blockieren (`0x0C`-`0x0E`)
+
+Pakete, die MeshCore selbst verwirft, werden auf dem LoRa-Empfangspfad immer verworfen: nicht unterstützte Version, ungültiger Pfad, Nutzdaten größer als 184 Byte.
 
 ADVERT-Filter (im Server-Modus in beiden Richtungen, sonst nur LoRa-Empfang):
 
@@ -170,13 +175,22 @@ ADVERT-Filter (im Server-Modus in beiden Richtungen, sonst nur LoRa-Empfang):
 
 Scope-Filter (im Server-Modus in beiden Richtungen, sonst nur LoRa-Empfang):
 
-- Gruppen-Pakete (`GRP_TXT`, `GRP_DATA`) ohne Transport-Scope blockieren
+- Gruppen-Pakete (`GRP_TXT`, `GRP_DATA`) ohne Transport-Scope blockieren (auch Transport-Code `0000`)
+- erlaubte Scopes: kommagetrennte Liste mit bis zu 8 Hashtag-Scopes (z. B. `#de, hamburg`, ein fehlendes `#` wird ergänzt). `T-FLOOD`-Pakete aller Typen, deren Transport-Code zu keinem davon passt, werden blockiert. Eine leere Liste schaltet die Prüfung ab. Wie bei MeshCore zählt Groß- und Kleinschreibung.
+
+Gruppenfilter (im Server-Modus in beiden Richtungen, sonst nur LoRa-Empfang):
+
+- Public-Channel blockieren
+- andere Gruppen blockieren: private Kanäle und Hashtag-Kanäle, die nicht in der Liste stehen
+- Hashtag-Kanäle: kommagetrennte Liste mit bis zu 8 Kanälen (z. B. `#hamburg`). Diese Kanäle werden immer weitergeleitet.
+
+Die Firmware erkennt einen Kanal an seinem Schlüssel: den Public-Channel am bekannten Schlüssel, Hashtag-Kanäle am aus dem Namen abgeleiteten Schlüssel. Private Kanäle lassen sich nicht erkennen. Das Log zeigt den Namen erkannter Kanäle (`Public`, `#hamburg`).
 
 Gefilterte Pakete erscheinen im Log mit dem Grund.
 
-### Public-Nachrichten
+### Kanal-Nachrichten
 
-Die Firmware entschlüsselt Textnachrichten des MeshCore-Public-Channels, die per LoRa empfangen werden, und zeigt sie auf der Seite `/messages` an, die neueste zuerst. Die letzten 35 Nachrichten liegen im RAM. Angezeigt werden nur Pakete, die die Empfangsfilter passieren, und eine mehrfach empfangene Nachricht erscheint einmal. Nachrichten, die über die TCP-Bridge eintreffen, werden nicht angezeigt.
+Die Firmware entschlüsselt Textnachrichten des MeshCore-Public-Channels und der Hashtag-Kanäle aus der Liste des Gruppenfilters, die per LoRa oder über die TCP-Bridge empfangen werden, und zeigt sie auf der Seite `/messages` an, die neueste zuerst. Die letzten 35 Nachrichten liegen im RAM. Von den LoRa-Paketen werden nur die angezeigt, die die Empfangsfilter passieren; Nachrichten, die über die TCP-Bridge eintreffen, werden immer angezeigt. Eine mehrfach empfangene Nachricht erscheint einmal. Die Infozeile zeigt die Herkunft (`LoRa`, `TCP` oder `LoRa + TCP`) und am Ende den Kanal (`Public` oder `#name`); RSSI und SNR gibt es nur beim LoRa-Empfang.
 
 ### Loop-Erkennung und Payload-Dedup (nur Server-Modus)
 
@@ -190,7 +204,13 @@ Der Server prüft nur, solange ein Client verbunden ist.
 
 ### Duty Cycle
 
-Die Firmware summiert die Sendezeit in einem Fenster von einer Stunde. Wird der eingestellte Maximalwert erreicht, blockiert sie weitere Sendungen und loggt `[DUTY] TX blockiert`. Der Wert 0 deaktiviert die Begrenzung.
+Die Firmware verwaltet wie MeshCore ein Sendebudget: Es entspricht dem eingestellten Anteil einer Stunde, füllt sich laufend wieder auf und ist nach dem Start voll. Jede Sendung verbraucht ihre gemessene Sendezeit. Eine Sendung braucht mindestens die halbe Airtime eines 255-Byte-Pakets als Budget, mindestens aber 100 ms. Reicht das Budget nicht, blockiert die Firmware die Sendung und loggt `[DUTY] TX blocked`. Der Wert 0 deaktiviert die Begrenzung.
+
+Mit aktiviertem **Load Shedding** verwirft die Firmware zusätzlich Pakete mit niedriger Priorität, wenn das Budget knapp wird: Ab 50 % verbrauchtem Budget sendet sie keine Adverts mehr, ab 85 % keine Gruppennachrichten (`GRP_TXT`, `GRP_DATA`) und keine `RAW_CUSTOM`-Pakete. Direktnachrichten, ACK, PATH und alle anderen Pakettypen werden gesendet, bis das Budget aufgebraucht ist. Verworfene Pakete verbrauchen kein Budget und werden als `[DUTY] Load shedding` geloggt. Load Shedding wirkt nur mit Duty-Cycle-Limit.
+
+### Airtime
+
+Die Seite `/airtime` zeigt die tatsächlich gesendeten LoRa-Pakete je Pakettyp, wahlweise für die letzte Stunde oder seit dem Neustart. Zwei farbige Balken zeigen den Anteil an der Sendezeit und an der Paketzahl; eine Tabelle listet Pakete, Sendezeit und Anteil je Typ. Mit Duty-Cycle-Limit zeigt die Seite zusätzlich das verbrauchte Budget und die vom Limit blockierten Pakete, mit aktiviertem Load Shedding die Schwellen 50 % und 85 % sowie die übersprungenen Pakete. Die Seite aktualisiert sich alle 30 s. Die Zähler liegen im RAM und beginnen nach einem Neustart bei 0.
 
 ### Heartbeat und Reconnect
 

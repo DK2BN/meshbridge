@@ -28,12 +28,12 @@ Configuration, status and log are available through a built-in web frontend. The
 - **Automatic reconnect** of the TCP connection with exponential backoff (5 s to 5 min)
 - **Heartbeat** in both directions with status data (uptime, free heap, LoRa RSSI/SNR, WiFi RSSI, duty cycle, firmware version, LoRa SF/CR/BW)
 - **Loop detection** (consecutive hops and CRC duplicates) and **payload deduplication** in server mode
-- **Receive filters** by hop count, RSSI, SNR, ADVERT type, ADVERT hops and transport scope
+- **Receive filters** by hop count, RSSI, SNR, payload type, ADVERT type, ADVERT hops, transport scope and group channel
 - **Duty cycle limit** for transmit time (window: 1 hour)
 - **WiFi with up to three networks** and an automatic access point as fallback
 - **Web frontend** with optional password protection (HTTP Basic Auth, user `admin`)
 - **Log** in a ring buffer, viewable in the browser
-- **Public channel messages** received via LoRa, viewable in the browser
+- **Channel messages** (public channel and hashtag channels) received via LoRa, viewable in the browser
 - **Watchdog**, status LED and (Heltec) OLED display with auto-off
 
 ## Topology
@@ -110,13 +110,14 @@ The frontend runs on port 80. The hostname on the WiFi network is derived from t
 | Page | Content |
 |---|---|
 | `/` | Status and restart |
+| `/airtime` | Transmitted LoRa packets per packet type (last hour / since boot) |
 | `/wifi` | Up to three WiFi networks, access point |
 | `/lora` | Frequency, SF, bandwidth, coding rate, power, RX boosted gain |
 | `/bridge` | Mode (off / client / server), host, ports, device name, remote LoRa changes, loop detection, payload dedup |
-| `/system` | LED, display, duty cycle, watchdog |
+| `/system` | LED, display, duty cycle, load shedding, watchdog |
 | `/filter` | Receive filters |
 | `/auth` | Password protection of the frontend |
-| `/messages` | Public channel messages (live) |
+| `/messages` | Public and hashtag channel messages (live) |
 | `/log` | Log (live), clear log |
 
 Changes to WiFi, LoRa and bridge settings are applied after saving without a restart. The settings are stored in the NVS flash of the ESP32.
@@ -140,6 +141,7 @@ Changes to WiFi, LoRa and bridge settings are applied after saving without a res
 | Filters | all | disabled |
 | LED | Mode / blink duration | 3 (LoRa RX+TX) / 100 ms |
 | Duty cycle | Maximum | 10 % |
+| Duty cycle | Load shedding | off |
 | Watchdog | Timeout | 60 s |
 | Display | Auto-off | 0 (always on) |
 | Web auth | enabled / password | off / `meshbridge` |
@@ -152,7 +154,7 @@ The preamble length is derived from the spreading factor as in MeshCore: 32 symb
 
 - **Disabled:** LoRa receive, display and log only.
 - **Client:** connects to the server, sends received LoRa packets to it and transmits packets received from the server via LoRa.
-- **Server:** like the client, additionally with loop detection, payload dedup and the ADVERT and scope filters in both directions.
+- **Server:** like the client, additionally with loop detection, payload dedup and the ADVERT, scope and group filters in both directions.
 
 ### Receive filters
 
@@ -161,6 +163,9 @@ General filters (LoRa receive path only):
 - maximum hop count
 - minimum and maximum RSSI
 - minimum SNR
+- block payload types not defined by MeshCore (`0x0C`-`0x0E`)
+
+Packets that MeshCore itself discards are always dropped on the LoRa receive path: unsupported version, invalid path, payload larger than 184 bytes.
 
 ADVERT filters (in server mode in both directions, otherwise LoRa receive only):
 
@@ -170,13 +175,22 @@ ADVERT filters (in server mode in both directions, otherwise LoRa receive only):
 
 Scope filter (in server mode in both directions, otherwise LoRa receive only):
 
-- block group packets (`GRP_TXT`, `GRP_DATA`) without transport scope
+- block group packets (`GRP_TXT`, `GRP_DATA`) without transport scope (also transport code `0000`)
+- allowed scopes: comma-separated list of up to 8 hashtag scopes (e.g. `#de, hamburg`, a missing `#` is added). `T-FLOOD` packets of all types whose transport code matches none of them are blocked. An empty list disables the check. As in MeshCore, the name is case-sensitive.
+
+Group filter (in server mode in both directions, otherwise LoRa receive only):
+
+- block the public channel
+- block other groups: private channels and hashtag channels that are not in the list
+- hashtag channels: comma-separated list of up to 8 channels (e.g. `#hamburg`). These channels are always forwarded.
+
+The firmware recognises a channel by its key: the public channel by its well-known key, hashtag channels by the key derived from the name. Private channels cannot be recognised. The log shows the name of recognised channels (`Public`, `#hamburg`).
 
 Filtered packets appear in the log with the reason.
 
-### Public messages
+### Channel messages
 
-The firmware decrypts text messages of the MeshCore public channel received via LoRa and shows them on the `/messages` page, newest first. The last 35 messages are kept in RAM. Only packets that pass the receive filters are shown, and a message received several times is shown once. Messages arriving through the TCP bridge are not shown.
+The firmware decrypts text messages of the MeshCore public channel and of the hashtag channels from the group filter list received via LoRa or through the TCP bridge and shows them on the `/messages` page, newest first. The last 35 messages are kept in RAM. Of the LoRa packets, only those that pass the receive filters are shown; messages arriving through the TCP bridge are always shown. A message received several times is shown once. The info line shows the source (`LoRa`, `TCP` or `LoRa + TCP`) and, at the end, the channel (`Public` or `#name`); RSSI and SNR are only available for LoRa reception.
 
 ### Loop detection and payload dedup (server mode only)
 
@@ -190,7 +204,13 @@ The server only checks while a client is connected.
 
 ### Duty cycle
 
-The firmware sums up the transmit time in a window of one hour. When the configured maximum is reached, it blocks further transmissions and logs `[DUTY] TX blocked`. The value 0 disables the limit.
+The firmware manages a transmit budget like MeshCore: it equals the configured share of one hour, refills continuously and is full after boot. Every transmission consumes its measured transmit time. A transmission requires at least half the airtime of a 255-byte packet as budget, but no less than 100 ms. If the budget is not sufficient, the firmware blocks the transmission and logs `[DUTY] TX blocked`. The value 0 disables the limit.
+
+With **load shedding** enabled, the firmware also skips low-priority packets when the budget runs low: from 50 % used budget it no longer sends adverts, from 85 % no group messages (`GRP_TXT`, `GRP_DATA`) and no `RAW_CUSTOM` packets. Direct messages, ACK, PATH and all other packet types are sent until the budget is exhausted. Skipped packets consume no budget and are logged as `[DUTY] Load shedding`. Load shedding is only active with a duty cycle limit.
+
+### Airtime
+
+The `/airtime` page shows the LoRa packets actually transmitted per packet type, either for the last hour or since boot. Two coloured bars show the share of transmit time and of packet count; a table lists packets, transmit time and share per type. With a duty cycle limit, the page also shows the used budget and the packets blocked by the limit; with load shedding enabled, the 50 % and 85 % thresholds and the skipped packets. The page refreshes every 30 s. The counters are kept in RAM and start at 0 after a restart.
 
 ### Heartbeat and reconnect
 
