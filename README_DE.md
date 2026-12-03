@@ -164,6 +164,7 @@ Allgemeine Filter (nur auf dem LoRa-Empfangspfad):
 - minimaler und maximaler RSSI
 - minimaler SNR
 - von MeshCore nicht definierte Pakettypen blockieren (`0x0C`-`0x0E`)
+- minimale Pfad-Hash-Größe (1, 2 oder 3 Byte): Flood-Pakete (`FLOOD`, `T-FLOOD`) aller Typen mit schmaleren Pfad-Hashes werden blockiert, auch Pakete mit 0 Hops (Log-Grund `hash size`). 1 Byte schaltet die Prüfung ab.
 
 Pakete, die MeshCore selbst verwirft, werden auf dem LoRa-Empfangspfad immer verworfen: nicht unterstützte Version, ungültiger Pfad, Nutzdaten größer als 184 Byte.
 
@@ -206,11 +207,11 @@ Der Server prüft nur, solange ein Client verbunden ist.
 
 Die Firmware verwaltet wie MeshCore ein Sendebudget: Es entspricht dem eingestellten Anteil einer Stunde, füllt sich laufend wieder auf und ist nach dem Start voll. Jede Sendung verbraucht ihre gemessene Sendezeit. Eine Sendung braucht mindestens die halbe Airtime eines 255-Byte-Pakets als Budget, mindestens aber 100 ms. Reicht das Budget nicht, blockiert die Firmware die Sendung und loggt `[DUTY] TX blocked`. Der Wert 0 deaktiviert die Begrenzung.
 
-Mit aktiviertem **Load Shedding** verwirft die Firmware zusätzlich Pakete mit niedriger Priorität, wenn das Budget knapp wird: Ab 50 % verbrauchtem Budget sendet sie keine Adverts mehr, ab 85 % keine Gruppennachrichten (`GRP_TXT`, `GRP_DATA`) und keine `RAW_CUSTOM`-Pakete. Direktnachrichten, ACK, PATH und alle anderen Pakettypen werden gesendet, bis das Budget aufgebraucht ist. Verworfene Pakete verbrauchen kein Budget und werden als `[DUTY] Load shedding` geloggt. Load Shedding wirkt nur mit Duty-Cycle-Limit.
+Mit aktiviertem **Load Shedding** verwirft die Firmware zusätzlich Pakete mit niedriger Priorität, wenn das Budget knapp wird: Ab 50 % verbrauchtem Budget sendet sie keine Adverts, Anfragen (`REQ`), Steuerpakete (`CONTROL`), `TRACE` und von MeshCore nicht definierten Pakettypen (`0x0C`-`0x0E`) mehr, ab 75 % keine Antworten (`RESP`), anonymen Anfragen (`ANON_REQ`) und `RAW_CUSTOM`-Pakete und ab 90 % keine Gruppennachrichten (`GRP_TXT`, `GRP_DATA`). Direktnachrichten (`TXT`), `ACK`, `PATH` und `MULTIPART` werden gesendet, bis das Budget aufgebraucht ist. Verworfene Pakete verbrauchen kein Budget und werden als `[DUTY] Load shedding` geloggt. Load Shedding wirkt nur mit Duty-Cycle-Limit.
 
 ### Airtime
 
-Die Seite `/airtime` zeigt die tatsächlich gesendeten LoRa-Pakete je Pakettyp, wahlweise für die letzte Stunde oder seit dem Neustart. Zwei farbige Balken zeigen den Anteil an der Sendezeit und an der Paketzahl; eine Tabelle listet Pakete, Sendezeit und Anteil je Typ. Mit Duty-Cycle-Limit zeigt die Seite zusätzlich das verbrauchte Budget und die vom Limit blockierten Pakete, mit aktiviertem Load Shedding die Schwellen 50 % und 85 % sowie die übersprungenen Pakete. Die Seite aktualisiert sich alle 30 s. Die Zähler liegen im RAM und beginnen nach einem Neustart bei 0.
+Die Seite `/airtime` zeigt die tatsächlich gesendeten LoRa-Pakete je Pakettyp, wahlweise für die letzte Stunde oder seit dem Neustart. Zwei farbige Balken zeigen den Anteil an der Sendezeit und an der Paketzahl; eine Tabelle listet Pakete, Sendezeit und Anteil je Typ. Mit Duty-Cycle-Limit zeigt die Seite zusätzlich das verbrauchte Budget und die vom Limit blockierten Pakete, mit aktiviertem Load Shedding die drei Load-Shedding-Stufen (50, 75, 90 %) sowie die verworfenen Pakete. Die Seite aktualisiert sich alle 30 s. Die Zähler liegen im RAM und beginnen nach einem Neustart bei 0.
 
 ### Heartbeat und Reconnect
 

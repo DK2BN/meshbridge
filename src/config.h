@@ -26,7 +26,7 @@
 #include <stdint.h>
 #include <string.h>
 
-#define MESHBRIDGE_VERSION "1.8.0"
+#define MESHBRIDGE_VERSION "1.9.0"
 
 // MeshCore uses a longer preamble for low spreading factors (32 for SF8 and below, 16 otherwise)
 #define LORA_PREAMBLE(sf)  ((sf) <= 8 ? 32 : 16)

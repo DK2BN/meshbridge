@@ -109,8 +109,10 @@
 #define DUTY_WINDOW_MS            3600000UL
 #define DUTY_EST_PACKET_LEN       255 // MeshCore MAX_TRANS_UNIT
 #define DUTY_MIN_RESERVE_MS       100
-#define LOAD_SHED_ADVERT_PCT      50 // used budget % from which adverts are skipped
-#define LOAD_SHED_GROUP_PCT       85 // used budget % from which group messages and RAW_CUSTOM are skipped
+// Load shedding: used budget % from which a stage of packet types is skipped (see loadShedSkip())
+#define LOAD_SHED_STAGE1_PCT      50 // ADVERT, REQ, CONTROL, TRACE, types 0x0C-0x0E
+#define LOAD_SHED_STAGE2_PCT      75 // RESP, ANON_REQ, RAW_CUSTOM
+#define LOAD_SHED_STAGE3_PCT      90 // GRP_TXT, GRP_DATA
 
 // ─── Includes ────────────────────────────────────────────────────────────────
 #include <Arduino.h>
@@ -179,6 +181,10 @@ bool loadShedding = false;
 // Block payload types not defined by MeshCore (0x0C-0x0E) in the LoRa receive path. Stored in its
 // own NVS key ("funknown"), not in Settings, so existing stored settings stay valid. Default: false.
 bool filterUnknownType = false;
+
+// Minimum path hash size (1-3 bytes) for flood packets in the LoRa receive path. 1 = filter off.
+// Stored in its own NVS key ("fhashmin"), not in Settings, so existing stored settings stay valid.
+uint8_t filterMinHashSize = 1;
 
 // Scope whitelist and group filter (/filter page). Stored in their own NVS keys ("scopes",
 // "hashtags", "gblkpub", "gblkoth"), not in Settings, so existing stored settings stay valid.
@@ -292,7 +298,9 @@ struct McPacketInfo {
   bool src_is_forwarder;
   uint16_t payload_offset;
   uint16_t transport_code;
-  uint8_t next_hash; // DIRECT: first path entry = next hop
+  uint8_t next_hash;    // DIRECT: first path entry = next hop
+  uint8_t hash_size;    // bytes per path entry (1-3)
+  uint8_t hop_entry[3]; // full path entry: FLOOD last forwarder, DIRECT next hop
 };
 
 // Scope or channel with its key. Hashtag scopes and channels: key = first 16 bytes of SHA-256("#name").
@@ -330,7 +338,8 @@ void srvSendFrame(uint8_t type, const uint8_t* data, uint16_t len);
 uint32_t crc32buf(const uint8_t* data, int len);
 bool loopDetectCheck(LoopEntry* cache, int& idx, const uint8_t* data, int len);
 bool payloadDedupCheck(LoopEntry* cache, int& idx, const uint8_t* buf, int len, const McPacketInfo& info);
-bool checkConsecHops(const uint8_t* buf, int len, const McPacketInfo& info, uint8_t* out_hash);
+bool checkConsecHops(const uint8_t* buf, int len, const McPacketInfo& info, const uint8_t** out_entry);
+void hashHex(const uint8_t* p, uint8_t size, char* out);
 McPacketInfo parseMcPacket(const uint8_t* buf, int len);
 const char* mcRouteName(uint8_t rt);
 const char* mcTypeName(uint8_t pt);
@@ -373,6 +382,7 @@ void applyDefaults() {
   remoteLoraAllow = false;
   loadShedding = false;
   filterUnknownType = false;
+  filterMinHashSize = 1;
   scopeListStr = "";
   hashtagListStr = "";
   grpBlockPublic = false;
@@ -392,6 +402,7 @@ void loadSettings() {
   remoteLoraAllow = prefs.getBool("rlora", false);
   loadShedding = prefs.getBool("lshed", false);
   filterUnknownType = prefs.getBool("funknown", false);
+  filterMinHashSize = constrain(prefs.getUChar("fhashmin", 1), 1, 3);
   scopeListStr = prefs.getString("scopes", "");
   hashtagListStr = prefs.getString("hashtags", "");
   grpBlockPublic = prefs.getBool("gblkpub", false);
@@ -406,6 +417,7 @@ void saveSettings() {
   prefs.putBool("rlora", remoteLoraAllow);
   prefs.putBool("lshed", loadShedding);
   prefs.putBool("funknown", filterUnknownType);
+  prefs.putUChar("fhashmin", filterMinHashSize);
   prefs.putString("scopes", scopeListStr);
   prefs.putString("hashtags", hashtagListStr);
   prefs.putBool("gblkpub", grpBlockPublic);
@@ -530,14 +542,24 @@ float dutyBudgetUsedPct() {
 }
 
 // Load shedding: true if this payload type must be skipped at the given used budget.
+// TXT, ACK, PATH and MULTIPART are never skipped (sent until the budget is exhausted).
 bool loadShedSkip(uint8_t payloadType, float usedPct) {
   switch (payloadType) {
   case MC_PAYLOAD_ADVERT:
-    return usedPct >= LOAD_SHED_ADVERT_PCT;
+  case MC_PAYLOAD_REQ:
+  case MC_PAYLOAD_CONTROL:
+  case MC_PAYLOAD_TRACE:
+  case 0x0C: // payload types not defined by MeshCore
+  case 0x0D:
+  case 0x0E:
+    return usedPct >= LOAD_SHED_STAGE1_PCT;
+  case MC_PAYLOAD_RESP:
+  case MC_PAYLOAD_ANON_REQ:
+  case MC_PAYLOAD_RAW_CUSTOM:
+    return usedPct >= LOAD_SHED_STAGE2_PCT;
   case MC_PAYLOAD_GRP_TXT:
   case MC_PAYLOAD_GRP_DATA:
-  case MC_PAYLOAD_RAW_CUSTOM:
-    return usedPct >= LOAD_SHED_GROUP_PCT;
+    return usedPct >= LOAD_SHED_STAGE3_PCT;
   default:
     return false;
   }
@@ -566,7 +588,7 @@ void ledLoop() {
 //  MeshCore packet parsing
 // ─────────────────────────────────────────────────────────────────────────────
 McPacketInfo parseMcPacket(const uint8_t* buf, int len) {
-  McPacketInfo info = { 0, 0, 0, 0xFF, 0xFF, false, 0, 0, 0xFF };
+  McPacketInfo info = { 0, 0, 0, 0xFF, 0xFF, false, 0, 0, 0xFF, 1, { 0 } };
   if (len < 2) return info;
   uint8_t header = buf[0];
   info.route_type = header & MC_ROUTE_MASK;
@@ -581,15 +603,19 @@ McPacketInfo parseMcPacket(const uint8_t* buf, int len) {
   uint8_t hash_size = MC_PATH_HASH_SIZE(path_len_byte);
   uint8_t hop_count = MC_PATH_HOP_COUNT(path_len_byte);
   info.path_len = hop_count;
+  info.hash_size = hash_size;
   if (hop_count > 0 && pos + (int)(hop_count * hash_size) <= len) {
     // FLOOD: the path grows, the last entry is the last forwarder.
     // DIRECT: the path holds the remaining route, the first entry is the next hop.
+    int entry = pos;
     if (info.route_type == MC_ROUTE_DIRECT || info.route_type == MC_ROUTE_TRANSPORT_DIRECT) {
       info.next_hash = buf[pos];
     } else {
-      info.src_hash = buf[pos + (hop_count - 1) * hash_size];
+      entry = pos + (hop_count - 1) * hash_size;
+      info.src_hash = buf[entry];
       info.src_is_forwarder = true;
     }
+    memcpy(info.hop_entry, &buf[entry], hash_size < 3 ? hash_size : 3);
   }
   int payload_offset = pos + hop_count * hash_size;
   info.payload_offset = (uint16_t)payload_offset;
@@ -678,14 +704,23 @@ const char* mcTypeName(uint8_t pt) {
 void mcAddrStr(const McPacketInfo& info, char* out, int out_len) {
   int n = 0;
   out[0] = 0;
+  // Path entries (forwarder, next hop) in full width, payload hashes are 1 byte
+  char src[7] = "";
+  if (info.src_is_forwarder)
+    hashHex(info.hop_entry, info.hash_size, src);
+  else
+    snprintf(src, sizeof(src), "%02x", info.src_hash);
   if (info.src_hash != 0xFF && info.dst_hash != 0xFF)
-    n = snprintf(out, out_len, " %02x->%02x", info.src_hash, info.dst_hash);
+    n = snprintf(out, out_len, " %s->%02x", src, info.dst_hash);
   else if (info.dst_hash != 0xFF)
     n = snprintf(out, out_len, " dst=%02x", info.dst_hash);
   else if (info.src_hash != 0xFF)
-    n = snprintf(out, out_len, " src=%02x", info.src_hash);
-  if (info.next_hash != 0xFF && n >= 0 && n < out_len)
-    snprintf(out + n, out_len - n, " next=%02x", info.next_hash);
+    n = snprintf(out, out_len, " src=%s", src);
+  if (info.next_hash != 0xFF && n >= 0 && n < out_len) {
+    char next[7] = "";
+    hashHex(info.hop_entry, info.hash_size, next);
+    snprintf(out + n, out_len - n, " next=%s", next);
+  }
 }
 
 // Logs the first bytes of packets whose payload type MeshCore does not define (0x0C-0x0E)
@@ -1213,6 +1248,9 @@ void loopLoRa() {
   } else if (filterUnknownType && info.payload_type > MC_PAYLOAD_CONTROL &&
              info.payload_type < MC_PAYLOAD_RAW_CUSTOM)
     filterReason = "unknown type";
+  else if (filterMinHashSize > 1 && info.hash_size < filterMinHashSize &&
+           (info.route_type == MC_ROUTE_FLOOD || info.route_type == MC_ROUTE_TRANSPORT_FLOOD))
+    filterReason = "hash size";
   else if (cfg.filterMaxHops > 0 && info.path_len > cfg.filterMaxHops)
     filterReason = "hops";
   else if (cfg.filterMinRssi != 0 && rssi < cfg.filterMinRssi)
@@ -1289,12 +1327,14 @@ void loopLoRa() {
 
     if (cfg.bridgeMode == 2 && srvClient && srvClient.connected()) {
       // 1. Consecutive-hop loop (path-based, FLOOD only)
-      uint8_t consecHash = 0xFF;
-      if (cfg.loopDetectConsecHops >= 2 && checkConsecHops(loraBuf, pktLen, info, &consecHash)) {
+      const uint8_t* consecEntry = nullptr;
+      if (cfg.loopDetectConsecHops >= 2 && checkConsecHops(loraBuf, pktLen, info, &consecEntry)) {
+        char consecHex[7] = "";
+        hashHex(consecEntry, info.hash_size, consecHex);
         snprintf(pktLogBuf, sizeof(pktLogBuf),
-                 "[LoRa->SRV] %-8s %-8s %3dB  RSSI=%d SNR=%.1f  hops=%d%s  -> consec (%02xx%d)",
+                 "[LoRa->SRV] %-8s %-8s %3dB  RSSI=%d SNR=%.1f  hops=%d%s  -> consec (%sx%d)",
                  mcRouteName(info.route_type), mcTypeName(info.payload_type), pktLen, (int)rssi, snr,
-                 info.path_len, addr, consecHash, cfg.loopDetectConsecHops);
+                 info.path_len, addr, consecHex, cfg.loopDetectConsecHops);
         logLine(pktLogBuf);
         ledBlink(1);
         radio.startReceive();
@@ -1554,31 +1594,27 @@ bool payloadDedupCheck(LoopEntry* cache, int& idx, const uint8_t* buf, int len, 
 
 // Returns true if a hop hash appears >= loopDetectConsecHops times in a row
 // in the path. Only useful for FLOOD/T-FLOOD.
-// out_hash: the repeated hash (0xFF if no loop)
-bool checkConsecHops(const uint8_t* buf, int len, const McPacketInfo& info, uint8_t* out_hash) {
-  if (out_hash) *out_hash = 0xFF;
+// out_entry: the repeated path entry (info.hash_size bytes, nullptr if no loop)
+bool checkConsecHops(const uint8_t* buf, int len, const McPacketInfo& info, const uint8_t** out_entry) {
+  if (out_entry) *out_entry = nullptr;
   int thresh = constrain(cfg.loopDetectConsecHops, 2, 8);
   if (info.route_type != MC_ROUTE_FLOOD && info.route_type != MC_ROUTE_TRANSPORT_FLOOD) return false;
   if (info.path_len < thresh) return false;
 
-  // Derive path start and hash size from payload_offset
   int path_start = 1;
   if (info.route_type == MC_ROUTE_TRANSPORT_FLOOD) path_start += 4;
   path_start += 1; // skip the path_len byte
-
-  uint8_t hs = (info.path_len > 0 && info.payload_offset > path_start)
-                   ? (info.payload_offset - path_start) / info.path_len
-                   : 1;
+  uint8_t hs = info.hash_size;
 
   int consec = 1;
   for (int i = 1; i < info.path_len; i++) {
     int pos_cur = path_start + i * hs;
     int pos_prev = path_start + (i - 1) * hs;
-    if (pos_cur >= len || pos_prev >= len) break;
-    if (buf[pos_cur] == buf[pos_prev]) {
+    if (pos_cur + hs > len) break;
+    if (memcmp(&buf[pos_cur], &buf[pos_prev], hs) == 0) {
       consec++;
       if (consec >= thresh) {
-        if (out_hash) *out_hash = buf[pos_cur];
+        if (out_entry) *out_entry = &buf[pos_cur];
         return true;
       }
     } else {
@@ -1586,6 +1622,12 @@ bool checkConsecHops(const uint8_t* buf, int len, const McPacketInfo& info, uint
     }
   }
   return false;
+}
+
+// Writes a path entry of 1-3 bytes as hex (out: at least 7 chars)
+void hashHex(const uint8_t* p, uint8_t size, char* out) {
+  for (uint8_t i = 0; i < size && i < 3; i++)
+    snprintf(out + i * 2, 3, "%02x", p[i]);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1758,11 +1800,13 @@ void serverLoop() {
       }
 
       // 1. Consecutive-hop loop (path-based, FLOOD only)
-      uint8_t consecHash = 0xFF;
-      if (cfg.loopDetectConsecHops >= 2 && checkConsecHops(srvRxBuf, srvRxExpect, info, &consecHash)) {
-        snprintf(srvLogBuf, sizeof(srvLogBuf), "[TCP->LoRa] %-8s %-8s %3dB  hops=%d%s  -> consec (%02xx%d)",
+      const uint8_t* consecEntry = nullptr;
+      if (cfg.loopDetectConsecHops >= 2 && checkConsecHops(srvRxBuf, srvRxExpect, info, &consecEntry)) {
+        char consecHex[7] = "";
+        hashHex(consecEntry, info.hash_size, consecHex);
+        snprintf(srvLogBuf, sizeof(srvLogBuf), "[TCP->LoRa] %-8s %-8s %3dB  hops=%d%s  -> consec (%sx%d)",
                  mcRouteName(info.route_type), mcTypeName(info.payload_type), srvRxExpect, info.path_len,
-                 addr, consecHash, cfg.loopDetectConsecHops);
+                 addr, consecHex, cfg.loopDetectConsecHops);
         logLine(srvLogBuf);
         radio.startReceive();
         break;

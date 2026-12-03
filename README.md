@@ -164,6 +164,7 @@ General filters (LoRa receive path only):
 - minimum and maximum RSSI
 - minimum SNR
 - block payload types not defined by MeshCore (`0x0C`-`0x0E`)
+- minimum path hash size (1, 2 or 3 bytes): flood packets (`FLOOD`, `T-FLOOD`) of all types with narrower path hashes are blocked, including packets with 0 hops (log reason `hash size`). 1 byte disables the check.
 
 Packets that MeshCore itself discards are always dropped on the LoRa receive path: unsupported version, invalid path, payload larger than 184 bytes.
 
@@ -206,11 +207,11 @@ The server only checks while a client is connected.
 
 The firmware manages a transmit budget like MeshCore: it equals the configured share of one hour, refills continuously and is full after boot. Every transmission consumes its measured transmit time. A transmission requires at least half the airtime of a 255-byte packet as budget, but no less than 100 ms. If the budget is not sufficient, the firmware blocks the transmission and logs `[DUTY] TX blocked`. The value 0 disables the limit.
 
-With **load shedding** enabled, the firmware also skips low-priority packets when the budget runs low: from 50 % used budget it no longer sends adverts, from 85 % no group messages (`GRP_TXT`, `GRP_DATA`) and no `RAW_CUSTOM` packets. Direct messages, ACK, PATH and all other packet types are sent until the budget is exhausted. Skipped packets consume no budget and are logged as `[DUTY] Load shedding`. Load shedding is only active with a duty cycle limit.
+With **load shedding** enabled, the firmware also skips low-priority packets when the budget runs low: from 50 % used budget it no longer sends adverts, requests (`REQ`), control packets (`CONTROL`), `TRACE` and the payload types not defined by MeshCore (`0x0C`-`0x0E`), from 75 % no responses (`RESP`), anonymous requests (`ANON_REQ`) and `RAW_CUSTOM` packets, and from 90 % no group messages (`GRP_TXT`, `GRP_DATA`). Direct messages (`TXT`), `ACK`, `PATH` and `MULTIPART` are sent until the budget is exhausted. Skipped packets consume no budget and are logged as `[DUTY] Load shedding`. Load shedding is only active with a duty cycle limit.
 
 ### Airtime
 
-The `/airtime` page shows the LoRa packets actually transmitted per packet type, either for the last hour or since boot. Two coloured bars show the share of transmit time and of packet count; a table lists packets, transmit time and share per type. With a duty cycle limit, the page also shows the used budget and the packets blocked by the limit; with load shedding enabled, the 50 % and 85 % thresholds and the skipped packets. The page refreshes every 30 s. The counters are kept in RAM and start at 0 after a restart.
+The `/airtime` page shows the LoRa packets actually transmitted per packet type, either for the last hour or since boot. Two coloured bars show the share of transmit time and of packet count; a table lists packets, transmit time and share per type. With a duty cycle limit, the page also shows the used budget and the packets blocked by the limit; with load shedding enabled, the three load shedding stages (50, 75, 90 %) and the dropped packets. The page refreshes every 30 s. The counters are kept in RAM and start at 0 after a restart.
 
 ### Heartbeat and reconnect
 

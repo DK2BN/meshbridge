@@ -6,6 +6,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [1.9.0] - 2026-12-02
+
+### Added
+
+- Receive filter on the `/filter` page: minimum path hash size (1, 2 or 3 bytes, default: 1 = off). Flood packets (`FLOOD`, `T-FLOOD`) of all types with narrower path hashes are blocked on the LoRa receive path, including packets with 0 hops. Log reason `hash size`. The setting is stored in its own NVS key, existing settings stay valid.
+
+### Changed
+
+- Load shedding works in three stages of used duty cycle budget: from 50 % `ADVERT`, `REQ`, `CONTROL`, `TRACE` and the payload types not defined by MeshCore (`0x0C`-`0x0E`) are skipped, from 75 % `RESP`, `ANON_REQ` and `RAW_CUSTOM`, from 90 % `GRP_TXT` and `GRP_DATA` (previously 85 %, together with `RAW_CUSTOM`). `TXT`, `ACK`, `PATH` and `MULTIPART` are sent until the budget is exhausted. The `/airtime` page marks the three stages in yellow, orange and red, with a legend of the packet types dropped from each stage.
+- Log lines show path entries in full width (1-3 bytes): the last forwarder of flood packets (`src=` or before `->`) and the next hop of direct packets (`next=`). Hashes from the payload stay 1 byte.
+
+### Fixed
+
+- Loop detection compares the full hop hash for 2- and 3-byte path hashes. Previously only the first byte was compared, so two different repeaters with the same first byte in a row were treated as a loop. The `consec` log line shows the full hash.
+
 ## [1.8.0] - 2026-11-21
 
 ### Added

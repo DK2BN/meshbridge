@@ -39,6 +39,7 @@ extern bool remoteLoraAllow;
 // Defined in meshbridge.ino: skip low-priority packets when the duty cycle budget runs low
 extern bool loadShedding;
 extern bool filterUnknownType;
+extern uint8_t filterMinHashSize;
 extern String scopeListStr;
 extern String hashtagListStr;
 extern bool grpBlockPublic;
@@ -73,6 +74,7 @@ static const char CSS[] PROGMEM = R"css(
 --text:#d4d7db;--text-strong:#fff;--text-mute:#8a9099;--text-dim:#6a7079;
 --accent:#87A35C;--accent-hover:#9ab873;
 --ok:#87A35C;--warn:#87A35C;--err:#ef4444;--danger:#dc2626;--danger-hover:#ef4444;
+--shed1:#eab308;--shed2:#f97316;--shed3:#ef4444;
 --shadow:0 2px 8px rgba(0,0,0,.3);
 }
 @media(prefers-color-scheme:light){:root{
@@ -81,6 +83,7 @@ static const char CSS[] PROGMEM = R"css(
 --text:#1f2328;--text-strong:#000;--text-mute:#57606a;--text-dim:#8a9099;
 --accent:#87A35C;--accent-hover:#6e8849;
 --ok:#16a34a;--warn:#87A35C;--err:#dc2626;--danger:#dc2626;--danger-hover:#b91c1c;
+--shed1:#ca8a04;--shed2:#ea580c;--shed3:#dc2626;
 --shadow:0 1px 3px rgba(0,0,0,.08);
 }}
 *{box-sizing:border-box;margin:0;padding:0}
@@ -160,6 +163,10 @@ table.leg td:first-child{width:auto;text-align:left;text-transform:none;letter-s
 .budget .mk{position:absolute;top:-3px;bottom:-3px;width:2px;background:var(--text-mute)}
 .mkl{position:relative;height:14px;font-size:.68rem;color:var(--text-dim)}
 .mkl span{position:absolute;transform:translateX(-50%);white-space:nowrap}
+.budget .mk.s1{background:var(--shed1)}.budget .mk.s2{background:var(--shed2)}.budget .mk.s3{background:var(--shed3)}
+.mkl span.s1{color:var(--shed1)}.mkl span.s2{color:var(--shed2)}.mkl span.s3{color:var(--shed3)}
+.chips{display:flex;flex-wrap:wrap;gap:6px 16px;margin-top:8px;font-size:.78rem;color:var(--text-mute)}
+.chips b{color:var(--text-strong);font-weight:600}
 </style>
 )css";
 
@@ -540,7 +547,7 @@ inline void setupWebRoutes(WebServer &srv, Settings &cfg, WebCallbacks &cb) {
          "<input type='text' name='duty'" + valn(cfg.dutyCycleMaxPct, 1) + ">"
          "<div class='toggle' style='margin-top:12px'><input type='checkbox' name='lshed'" + chk(loadShedding) + ">"
          "<span>Load shedding</span></div>"
-         "<p class='hint'>When the duty cycle budget is 50% used, adverts are no longer sent; from 85%, group messages and RAW_CUSTOM. Direct messages, ACK and PATH are sent until the budget is exhausted. Only active with a duty cycle limit.</p>"
+         "<p class='hint'>Used duty cycle budget from which packets are no longer sent: 50% ADVERT, REQ, CTRL, TRACE and undefined types (0x0C-0x0E); 75% RESP, ANON, RAW; 90% GRP_TXT, GRP_DATA. TXT, ACK, PATH and MULTI are sent until the budget is exhausted. Only active with a duty cycle limit.</p>"
          "</div></div>"
          "<div class='panel'><div class='panel-title'>Watchdog</div><div class='panel-body'>"
          "<label>Timeout (seconds, 10-300)</label>"
@@ -570,7 +577,7 @@ inline void setupWebRoutes(WebServer &srv, Settings &cfg, WebCallbacks &cb) {
   srv.on("/airtime", HTTP_GET, [&srv, &cfg]() {
     if (!checkAuth(srv, cfg)) return;
     bool boot = srv.arg("p") == "boot";
-    // Display order grouped like load shedding: advert, group/raw, direct, ack/path, other
+    // Display order and colours grouped by packet kind: advert, group/raw, direct, ack/path, other
     static const uint8_t order[16] = { 4, 5, 6, 15, 2, 0, 1, 7, 3, 8, 10, 9, 11, 12, 13, 14 };
     // Colour per payload type (index = type)
     static const char* const color[16] = {
@@ -623,12 +630,19 @@ inline void setupWebRoutes(WebServer &srv, Settings &cfg, WebCallbacks &cb) {
            String(dutyGetPct(), 1) + " % of " + String(cfg.dutyCycleMaxPct, 1) + " % limit</div>"
            "<div class='budget'><div class='fill' style='width:" + String(used, 1) + "%'></div>";
       if (loadShedding) {
-        b += "<div class='mk' style='left:" + String(LOAD_SHED_ADVERT_PCT) + "%'></div>"
-             "<div class='mk' style='left:" + String(LOAD_SHED_GROUP_PCT) + "%'></div></div>"
-             "<div class='mkl'><span style='left:" + String(LOAD_SHED_ADVERT_PCT) + "%'>" +
-             String(LOAD_SHED_ADVERT_PCT) + " % adverts off</span>"
-             "<span style='left:" + String(LOAD_SHED_GROUP_PCT) + "%'>" + String(LOAD_SHED_GROUP_PCT) +
-             " % group off</span></div>";
+        const int stage[3]       = { LOAD_SHED_STAGE1_PCT, LOAD_SHED_STAGE2_PCT, LOAD_SHED_STAGE3_PCT };
+        const char* stageTypes[3] = { "ADVERT, REQ, CTRL, TRACE", "RESP, ANON, RAW", "GRP" };
+        for (int i = 0; i < 3; i++)
+          b += "<div class='mk s" + String(i + 1) + "' style='left:" + String(stage[i]) + "%'></div>";
+        b += "</div><div class='mkl'>";
+        for (int i = 0; i < 3; i++)
+          b += "<span class='s" + String(i + 1) + "' style='left:" + String(stage[i]) + "%'>" + String(stage[i]) +
+               " %</span>";
+        b += "</div><div class='chips'><span>Dropped from</span>";
+        for (int i = 0; i < 3; i++)
+          b += "<span><span class='sw' style='background:var(--shed" + String(i + 1) + ")'></span><b>" +
+               String(stage[i]) + " %</b> " + stageTypes[i] + "</span>";
+        b += "</div>";
       } else {
         b += "</div>";
       }
@@ -654,7 +668,7 @@ inline void setupWebRoutes(WebServer &srv, Settings &cfg, WebCallbacks &cb) {
       b += String("<tr><td><b>Total</b></td><td>") + (int)(totCnt + 0.5f) + "</td><td>" +
            String(totMs / 1000.0f, 1) + " s</td><td>100 %</td></tr></table>";
     }
-    if (loadShedding) b += "<p class='hint'>Skipped by load shedding: " + dropped(AIRTIME_SHED) + "</p>";
+    if (loadShedding) b += "<p class='hint'>Dropped by load shedding: " + dropped(AIRTIME_SHED) + "</p>";
     if (cfg.dutyCycleMaxPct > 0.0f)
       b += "<p class='hint'>Blocked by duty cycle limit: " + dropped(AIRTIME_BLOCKED) + "</p>";
     b += "</div></div>";
@@ -681,6 +695,11 @@ inline void setupWebRoutes(WebServer &srv, Settings &cfg, WebCallbacks &cb) {
          "SNR: &gt;+5 good &middot; 0 marginal &middot; &lt;-10 bad (SF8 ~-10 dB)</p>"
          "<div class='toggle' style='margin-top:12px'><input type='checkbox' name='fblkunk'" + chk(filterUnknownType) + ">"
          "<span>Block payload types not defined by MeshCore (0x0C&ndash;0x0E)</span></div>"
+         "<label>Min path hash size</label><select name='fhashmin'>" +
+         selopt(filterMinHashSize, 1, "1 byte (off)") +
+         selopt(filterMinHashSize, 2, "2 bytes") +
+         selopt(filterMinHashSize, 3, "3 bytes") +
+         "</select>"
          "</div></div>"
          "<div class='panel'><div class='panel-title'>ADVERT-Filter</div><div class='panel-body'>"
          "<div class='toggle'><input type='checkbox' name='fblkzero'" + chk(cfg.filterBlockZerohopAdvert) + ">"
@@ -726,6 +745,7 @@ inline void setupWebRoutes(WebServer &srv, Settings &cfg, WebCallbacks &cb) {
     cfg.filterBlockAdvertSensor   = srv.hasArg("fblksens");
     cfg.filterRequireScopeGrp     = srv.hasArg("fscopegrp");
     filterUnknownType             = srv.hasArg("fblkunk");
+    filterMinHashSize             = constrain((int)srv.arg("fhashmin").toInt(), 1, 3);
     grpBlockPublic                = srv.hasArg("gblkpub");
     grpBlockOther                 = srv.hasArg("gblkoth");
     scopeListStr                  = srv.arg("scopes");
